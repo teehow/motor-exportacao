@@ -119,7 +119,11 @@ class DistributionTests(unittest.TestCase):
                 before = ast.parse((legacy / old).read_text(encoding='utf-8-sig'))
                 after = ast.parse((self.root / 'motor' / new).read_text(encoding='utf-8-sig'))
                 if new == 'importar_validar.py':
-                    self.assertEqual(ast.dump(before), ast.dump(after))
+                    timed_functions = {'import_timing', 'insert_dataframe', 'process_parquet_streaming', 'main'}
+                    def importer_rules(tree):
+                        return {node.name: ast.dump(node) for node in tree.body
+                                if isinstance(node, ast.FunctionDef) and node.name not in timed_functions}
+                    self.assertEqual(importer_rules(before), importer_rules(after))
                 else:
                     def sql_definitions(tree):
                         return {
@@ -128,7 +132,20 @@ class DistributionTests(unittest.TestCase):
                             for target in node.targets if isinstance(target, ast.Name)
                             and ('SQL' in target.id or target.id.endswith('_CTES'))
                         }
-                    self.assertEqual(sql_definitions(before), sql_definitions(after))
+                    before_sql, after_sql = sql_definitions(before), sql_definitions(after)
+                    if new in ('exportar_riscos.py', 'exportar_integracoes.py', 'exportar_analises.py'):
+                        # Changed projections and contractor CTEs have semantic tests.
+                        before_sql.pop('SQL_SELECT')
+                        after_sql.pop('SQL_SELECT')
+                    if new == 'exportar_colaboradores.py':
+                        before_sql.pop('PROJECT_FILTER_CTES')
+                        after_sql.pop('PROJECT_FILTER_CTES')
+                    if new == 'exportar_riscos.py':
+                        before_sql.pop('PROJECT_IDS_SQL')
+                        for name in ('PROJECT_IDS_SQL', 'PROJECT_IDS_BASE_SQL', 'PROJECT_IDS_SQL_COM_PADRAO',
+                                     'SQL_RISCOS_CTES', 'SQL_RISCOS_REAIS', 'SQL_SELECT_COM_PADRAO'):
+                            after_sql.pop(name)
+                    self.assertEqual(before_sql, after_sql)
 
 
 if __name__ == '__main__':

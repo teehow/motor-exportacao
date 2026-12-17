@@ -9,7 +9,7 @@ import struct
 import sys
 from pathlib import Path
 
-DEPENDENCIES = {'pandas': 'pandas', 'pyarrow': 'pyarrow', 'psycopg2': 'psycopg2-binary', 'sqlalchemy': 'SQLAlchemy', 'pyodbc': 'pyodbc', 'tkinter': None}
+DEPENDENCIES = {'pandas': 'pandas', 'openpyxl': 'openpyxl', 'pyarrow': 'pyarrow', 'psycopg2': 'psycopg2-binary', 'sqlalchemy': 'SQLAlchemy', 'pyodbc': 'pyodbc', 'tkinter': None}
 
 
 def check_integrity(root):

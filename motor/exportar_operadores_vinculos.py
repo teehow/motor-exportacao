@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+from migracao_cnpj import consolidated_export_query
 from migracao_contrato_mapping import apply_contrato_mapping
 from migracao_export_dates import adjust_export_datetimes
 from migracao_sql_export import iter_sql_chunks
@@ -29,7 +30,7 @@ PARQUET_SCHEMA = pa.schema([
 # Query parametrizada por company_id
 SQL_SELECT = "with " + CONTRATADAS_CTE + r"""
 select distinct
-        CPN.cnpj        as contratante_cnpj
+        CPN.cnpj /* cnpj_consolidavel */ as contratante_cnpj
       , PRJ.name        as contrato_numero
       , PRJ.id          as _contrato_project_id
       , PRJ_CPN.company_id as contratada_identificador
@@ -61,7 +62,7 @@ where ACC.deleted = false
 union
 
 select distinct
-        CPN.cnpj        as contratante_cnpj 
+        CPN.cnpj /* cnpj_consolidavel */ as contratante_cnpj
       , PRJ.name as contrato_numero
       , PRJ.id as _contrato_project_id
       , PCA.provider_id as contratada_identificador
@@ -131,10 +132,11 @@ def export_to_parquet(args: argparse.Namespace, out_path: Path) -> None:
     try:
         logger.info("Executando consulta (company_id=%s)...", args.company_id)
 
+        sql, params = consolidated_export_query(SQL_SELECT, args, {"company_id": args.company_id, "project_names": args.project_names, "contratada_cnpjs": args.contratada_cnpjs, "contratada_project_ids": args.contratada_project_ids, "project_company_account_ids": args.project_company_account_ids})
         for chunk in iter_sql_chunks(
-            SQL_SELECT,
+            sql,
             conn,
-            params={"company_id": args.company_id, "project_names": args.project_names, "contratada_cnpjs": args.contratada_cnpjs, "project_company_account_ids": args.project_company_account_ids},
+            params=params,
             chunksize=args.chunksize,
         ):
             chunk = apply_contrato_mapping(chunk, args)

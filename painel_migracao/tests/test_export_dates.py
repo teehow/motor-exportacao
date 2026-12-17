@@ -5,7 +5,7 @@ import unittest
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import MagicMock, Mock, patch
 
 import pandas as pd
 import pyarrow as pa
@@ -19,6 +19,95 @@ from migracao_export_dates import DATE_ONLY_COLUMNS, adjust_export_datetimes
 
 
 class ExportDateTests(unittest.TestCase):
+    def test_delivery_review_timestamp_roundtrip_keeps_nulls_and_shifts_only_on_export(self):
+        module = module_from(ROOT / 'motor', 'exportar_analises.py')
+        importer = module_from(ROOT / 'motor', 'importar_validar.py')
+        schema = module.build_parquet_schema(pa)
+        timestamp = datetime(2026, 11, 25, 1, 15, 36, 123000)
+        fields = {field.name: [None, None] for field in schema}
+        fields.update(competencia_data=[date(2026, 11, 1)] * 2,
+                      entrega_data_baixa=[timestamp, None],
+                      entrega_autor_baixa_identificador=['revisor@example.com', None])
+        frame = module.normalize_batch(pd.DataFrame(fields))
+        table = adjust_export_datetimes(pa.Table.from_pandas(frame, schema=schema, preserve_index=False))
+        with tempfile.TemporaryDirectory(dir=ROOT) as folder:
+            out = Path(folder) / 'analises.parquet'
+            pq.write_table(table, out)
+            mapped = importer.map_analises(pq.read_table(out).to_pandas(), 7455)
+        self.assertEqual(mapped['entrega_data_baixa'].iat[0], timestamp - timedelta(hours=3))
+        self.assertEqual(mapped['entrega_autor_baixa_identificador'].iat[0], 'revisor@example.com')
+        self.assertTrue(pd.isna(mapped['entrega_data_baixa'].iat[1]))
+        self.assertTrue(pd.isna(mapped['entrega_autor_baixa_identificador'].iat[1]))
+
+    def test_procedure_export_logs_cursor_fetch_and_write_without_changing_rows(self):
+        module = module_from(ROOT / 'motor', 'exportar_procedimentos.py')
+        schema = module.build_parquet_schema(pa)
+        fields = schema.names
+        value = datetime(2026, 11, 13, 12, 0)
+        row = tuple(value if pa.types.is_timestamp(f.type) else value.date() if pa.types.is_date(f.type)
+                    else 1 if pa.types.is_integer(f.type) else 'teste' for f in schema)
+        args = SimpleNamespace(company_id=7455, project_names=None, pendency_ids=None, contratada_cnpjs=None,
+                               contratada_project_ids=None, considerar_inactive=True, contrato_numero_mapping={},
+                               batch_size=1, fetch_size=None, project_block_size=0, parquet_compression='zstd')
+        connection = MagicMock()
+        cursor = connection.cursor.return_value.__enter__.return_value
+        cursor.description = [(field,) for field in fields]
+        cursor.fetchmany.side_effect = [[row], [row], []]
+        with tempfile.TemporaryDirectory(dir=ROOT) as folder, \
+                patch.object(module, 'build_connect_kwargs', return_value={}), \
+                patch.object(module.psycopg2, 'connect', return_value=connection), \
+                self.assertLogs(module.logger, level='INFO') as logs:
+            out = Path(folder) / 'procedimentos.parquet'
+            module.export_to_parquet(args, out)
+            result = pq.read_table(out)
+        self.assertEqual(result.num_rows, 2)
+        self.assertEqual(result['analise_data_analise'].to_pylist(), [value - timedelta(hours=3)] * 2)
+        self.assertEqual([call.args for call in cursor.fetchmany.call_args_list], [(1,), (1,), (1,)])
+        self.assertIsNone(cursor.execute.call_args.args[1]['project_ids'])
+        self.assertTrue(any('Cursor PostgreSQL aberto' in line for line in logs.output))
+        self.assertEqual(sum('Busca PostgreSQL:' in line for line in logs.output), 3)
+        self.assertTrue(any('Tempos acumulados:' in line and 'escrita Parquet:' in line for line in logs.output))
+
+    def test_procedure_batches_span_project_blocks_and_respect_fetch_size(self):
+        module = module_from(ROOT / 'motor', 'exportar_procedimentos.py')
+        schema = module.build_parquet_schema(pa)
+        value = datetime(2026, 11, 13, 12, 0)
+        row = tuple(value if pa.types.is_timestamp(f.type) else value.date() if pa.types.is_date(f.type)
+                    else 1 if pa.types.is_integer(f.type) else 'teste' for f in schema)
+        args = SimpleNamespace(company_id=7455, project_names=['A', 'B', 'C'], pendency_ids=[21],
+                               contratada_cnpjs=['12345678000100'], contratada_project_ids=[10],
+                               considerar_inactive=True, contrato_numero_mapping={}, batch_size=3, fetch_size=2,
+                               project_block_size=2, parquet_compression='none')
+        connection = MagicMock()
+        conn = connection
+        projects, first, second = [MagicMock() for _ in range(3)]
+        conn.cursor.side_effect = [projects, first, second]
+        projects.__enter__.return_value.fetchall.return_value = [(10,), (20,), (30,)]
+        cursors = [first.__enter__.return_value, second.__enter__.return_value]
+        for cursor in cursors:
+            cursor.description = [(field,) for field in schema.names]
+            cursor.fetchmany.side_effect = [[row, row], []]
+        with tempfile.TemporaryDirectory(dir=ROOT) as folder, \
+                patch.object(module, 'build_connect_kwargs', return_value={}), \
+                patch.object(module.psycopg2, 'connect', return_value=connection):
+            out = Path(folder) / 'procedimentos.parquet'
+            module.export_to_parquet(args, out)
+            metadata = pq.ParquetFile(out).metadata
+
+        conn.set_session.assert_called_once_with(readonly=True, isolation_level='REPEATABLE READ')
+        self.assertEqual(projects.__enter__.return_value.execute.call_args.args[1],
+                         {'company_id': 7455, 'project_names': ['A', 'B', 'C']})
+        for cursor, ids in zip(cursors, ([10, 20], [30])):
+            sql, params = cursor.execute.call_args.args
+            self.assertIn('PRJ.id = any(%(project_ids)s::integer[])', sql)
+            self.assertEqual(params['project_ids'], ids)
+            self.assertEqual(params['pendency_ids'], [21])
+            self.assertEqual(params['contratada_project_ids'], [10])
+            self.assertEqual([call.args for call in cursor.fetchmany.call_args_list], [(2,), (2,)])
+        self.assertEqual(metadata.num_rows, 4)
+        self.assertEqual([metadata.row_group(i).num_rows for i in range(metadata.num_row_groups)], [3, 1])
+        self.assertEqual(metadata.row_group(0).column(0).compression, 'UNCOMPRESSED')
+
     def test_datetime_shift_midnight_nulls_precision_and_metadata(self):
         for unit in ('s', 'ms', 'us', 'ns'):
             with self.subTest(unit=unit):
@@ -137,7 +226,7 @@ class ExportDateTests(unittest.TestCase):
                 frame = pd.DataFrame({field: [value, None], 'contrato_numero': ['teste', 'teste'],
                                       'turma_data': [pd.Timestamp('2026-10-30')] * 2})
                 args = SimpleNamespace(host='teste', port=5432, dbname='teste', user='teste', password='', sslmode='disable',
-                                       company_id=1, project_names=None, contratada_cnpjs=None, project_company_account_ids=None,
+                                       company_id=1, project_names=None, contratada_cnpjs=None, contratada_project_ids=None, project_company_account_ids=None,
                                        chunksize=10, compression='snappy', contrato_numero_mapping={})
                 out = Path(folder) / 'resultado.parquet'
                 with patch.object(module.psycopg2, 'connect', return_value=Mock()), patch.object(module, 'iter_sql_chunks', return_value=iter([frame])):

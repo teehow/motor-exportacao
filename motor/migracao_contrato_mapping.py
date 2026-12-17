@@ -21,7 +21,8 @@ def load_contrato_mapping(path: Path) -> dict[int, tuple[str, str] | tuple[str, 
             dialect = csv.excel()
             dialect.delimiter = ";" if ";" in sample else ","
         first_row = True
-        for line_number, row in enumerate(csv.reader(source, dialect), start=1):
+        # O escape de aspas do CSV nao depende de aparecer na amostra do Sniffer.
+        for line_number, row in enumerate(csv.reader(source, dialect, doublequote=True), start=1):
             if not row or all(not value.strip() for value in row):
                 continue
             if len(row) not in (3, 4):

@@ -4,9 +4,12 @@
 from __future__ import annotations
 
 import argparse
+from migracao_cnpj import consolidated_export_query
+from contextlib import closing
 from migracao_contrato_mapping import apply_contrato_mapping
 from migracao_export_dates import adjust_export_datetimes
-from migracao_project_filter import parse_project_args
+from migracao_project_filter import CONTRATADAS_ENTRADA_CTE, parse_project_args
+from migracao_sql_export import iter_project_rows
 import logging
 import os
 from pathlib import Path
@@ -21,7 +24,7 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s | %(levelname)s | %(
 logger = logging.getLogger("export_colaboradores")
 
 # 02.COLABORADORES (company_id parametrizado)
-PROJECT_FILTER_CTES = r"""
+PROJECT_FILTER_CTES = CONTRATADAS_ENTRADA_CTE + r""",
 projetos_filtrados as (
     select PRJ.id, PRJ.company_id, PRJ.name, PRJ.deleted, PRJ.start_date, PRJ.end_date
     from project as PRJ
@@ -35,8 +38,9 @@ contratadas_filtradas as (
     from projetos_filtrados as PF
     inner join project_company as PCF on PCF.project_id = PF.id and PCF.deleted = false
     inner join company as CF on CF.id = PCF.company_id and CF.deleted = false
-    where %(contratada_cnpjs)s::text[] is not null
-      and regexp_replace(CF.cnpj, '[^0-9]', '', 'g') = any(%(contratada_cnpjs)s::text[])
+    inner join contratadas_entrada as F
+            on F.project_id = PCF.project_id
+           and F.cnpj = regexp_replace(CF.cnpj, '[^0-9]', '', 'g')
 )
 """
 
@@ -199,7 +203,7 @@ colaborador_demissao as materialized (
 )
 
 select
-        CTR.cnpj		as contratante_cnpj
+        CTR.cnpj /* cnpj_consolidavel */ as contratante_cnpj
 	  , PRJ.name as contrato_numero
 	  , PRJ.id as _contrato_project_id
 	  , CPN.id			as contratada_identificador
@@ -381,7 +385,7 @@ where   PRJ.company_id = %(company_id)s
   and   EMP.deleted = false
 union
 select
-        CTR.cnpj		as contratante_cnpj
+        CTR.cnpj /* cnpj_consolidavel */ as contratante_cnpj
 	  , PRJ.name as contrato_numero
 	  , PRJ.id as _contrato_project_id
 	  , CPN.id			as contratada_identificador
@@ -644,6 +648,8 @@ def parse_args() -> argparse.Namespace:
         default=int(os.getenv("MIGRACAO_COLABORADORES_PROJECT_BLOCK_SIZE", "50")),
         help="Projetos por bloco de consulta. Use 0 para consultar a empresa inteira.",
     )
+    p.add_argument("--workers", type=int, choices=range(1, 5), default=1,
+                   help="Consultas em paralelo (padrao: 1). Acima de 1 requer projetos por bloco.")
     return parse_project_args(p)
 
 
@@ -665,6 +671,7 @@ def build_project_blocks(conn, args: argparse.Namespace) -> list[list[int] | Non
             "project_ids": None,
             "pendency_ids": args.pendency_ids,
             "contratada_cnpjs": args.contratada_cnpjs,
+            "contratada_project_ids": args.contratada_project_ids,
             "considerar_inactive": args.considerar_inactive,
         })
         project_ids = [row[0] for row in cur.fetchall()]
@@ -673,9 +680,15 @@ def build_project_blocks(conn, args: argparse.Namespace) -> list[list[int] | Non
 
 
 def export_to_parquet(args: argparse.Namespace, out_path: Path) -> None:
+    started_export = perf_counter()
     if args.chunksize <= 0:
         raise ValueError("--chunksize precisa ser maior que zero.")
-    conn = psycopg2.connect(
+    if args.project_block_size < 0:
+        raise ValueError("--project-block-size precisa ser maior ou igual a zero.")
+    workers = getattr(args, "workers", 1)
+    if not 1 <= workers <= 4 or (workers > 1 and not args.project_block_size):
+        raise ValueError("--workers deve estar entre 1 e 4; acima de 1 requer --project-block-size maior que zero.")
+    connect_kwargs = dict(
         host=args.host,
         port=args.port,
         dbname=args.dbname,
@@ -684,46 +697,41 @@ def export_to_parquet(args: argparse.Namespace, out_path: Path) -> None:
         sslmode=args.sslmode,
     )
 
-    parquet_writer = None
+    tmp_path = out_path.with_name(f"{out_path.name}.tmp")
+    tmp_path.unlink(missing_ok=True)
+    compression = None if args.compression.lower() == "none" else args.compression.lower()
+    params = {
+        "company_id": args.company_id,
+        "project_names": args.project_names,
+        "pendency_ids": args.pendency_ids,
+        "contratada_cnpjs": args.contratada_cnpjs,
+        "contratada_project_ids": args.contratada_project_ids,
+        "considerar_inactive": args.considerar_inactive,
+    }
     total = 0
     timings = dict(leitura=0.0, dataframe=0.0, arrow=0.0, escrita=0.0)
+    sql, params = consolidated_export_query(SQL_SELECT, args, params)
 
     try:
         logger.info("Executando consulta (company_id=%s)...", args.company_id)
 
-        project_blocks = build_project_blocks(conn, args)
-        compression = None if args.compression.lower() == "none" else args.compression.lower()
-        parquet_writer = pq.ParquetWriter(out_path, PARQUET_SCHEMA, compression=compression)
-        logger.info("Blocos de projetos: %s", len(project_blocks))
-        for block_index, project_ids in enumerate(project_blocks, start=1):
-            block_started = perf_counter()
-            block_read_started = timings["leitura"]
-            logger.info("Bloco %s/%s: projetos=%s", block_index, len(project_blocks), project_ids)
-            block_rows = 0
-            cursor_name = f"export_colaboradores_{os.getpid()}_{block_index}"
-            with conn.cursor(name=cursor_name) as cur:
-                cur.itersize = args.chunksize
-                cur.execute(SQL_SELECT, {
-                    "company_id": args.company_id,
-                    "project_names": args.project_names,
-                    "pendency_ids": args.pendency_ids,
-                    "contratada_cnpjs": args.contratada_cnpjs,
-                    "project_ids": project_ids,
-                    "considerar_inactive": args.considerar_inactive,
-                })
-                while True:
-                    started = perf_counter()
-                    rows = cur.fetchmany(args.chunksize)
-                    read_seconds = perf_counter() - started
+        with closing(psycopg2.connect(**connect_kwargs)) as conn:
+            if workers > 1:
+                conn.set_session(readonly=True, isolation_level="REPEATABLE READ")
+            else:
+                conn.set_session(readonly=True)
+            project_blocks = build_project_blocks(conn, args)
+            logger.info("Blocos de projetos: %s", len(project_blocks))
+            batches = iter_project_rows(
+                conn, lambda: psycopg2.connect(connect_timeout=15, **connect_kwargs),
+                workers, project_blocks, sql, params, args.chunksize, logger,
+            )
+            with pq.ParquetWriter(tmp_path, PARQUET_SCHEMA, compression=compression) as parquet_writer, closing(batches):
+                for rows, columns, read_seconds in batches:
                     timings["leitura"] += read_seconds
-                    logger.info(
-                        "Busca PostgreSQL: bloco %s/%s; %s linhas; %.3fs",
-                        block_index, len(project_blocks), len(rows), read_seconds,
-                    )
                     if not rows:
-                        break
+                        continue
                     started = perf_counter()
-                    columns = [column[0] for column in cur.description]
                     chunk = pd.DataFrame.from_records(rows, columns=columns)
                     chunk = apply_contrato_mapping(chunk, args)
                     chunk["colaborador_salario"] = pd.to_numeric(
@@ -740,29 +748,23 @@ def export_to_parquet(args: argparse.Namespace, out_path: Path) -> None:
                     timings["dataframe"] += after_dataframe - started
                     timings["arrow"] += after_arrow - after_dataframe
                     timings["escrita"] += finished - after_arrow
-                    block_rows += len(chunk)
                     total += len(chunk)
                     logger.info(
                         "Registros exportados: %d; lote: %s; dataframe: %.3fs; Arrow: %.3fs; escrita: %.3fs",
                         total, len(chunk), after_dataframe - started,
                         after_arrow - after_dataframe, finished - after_arrow,
                     )
-            logger.info(
-                "Bloco %s/%s concluido: %s linhas; total: %.3fs; buscas PostgreSQL: %.3fs",
-                block_index, len(project_blocks), block_rows,
-                perf_counter() - block_started, timings["leitura"] - block_read_started,
-            )
-
+        tmp_path.replace(out_path)
         if total == 0:
             logger.warning("Consulta nao retornou registros. Parquet vazio gerado com schema fixo.")
         logger.info("Parquet gerado com sucesso: %s", out_path)
 
     finally:
-        if parquet_writer:
-            parquet_writer.close()
-        conn.close()
+        tmp_path.unlink(missing_ok=True)
 
     logger.info("Total de registros: %d", total)
+    elapsed = perf_counter() - started_export
+    logger.info("Vazao media da exportacao: %.0f registros/s em %.3fs.", total / elapsed, elapsed)
     logger.info(
         "Tempos acumulados: leitura PostgreSQL: %.3fs; dataframe: %.3fs; Arrow: %.3fs; escrita Parquet: %.3fs",
         timings["leitura"], timings["dataframe"], timings["arrow"], timings["escrita"],

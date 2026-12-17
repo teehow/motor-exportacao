@@ -4,11 +4,14 @@
 from __future__ import annotations
 
 import argparse
+from migracao_cnpj import consolidated_export_query
 from migracao_contrato_mapping import apply_contrato_mapping
 from migracao_export_dates import adjust_export_datetimes
-from migracao_project_filter import CONTRATADAS_CTE, parse_project_args
+from migracao_project_filter import CONTRATADAS_CTE, CONTRATADAS_ENTRADA_CTE, parse_project_args
+from migracao_sql_export import iter_parallel_project_batches
 import logging
 import os
+from contextlib import closing
 from datetime import date, datetime
 from pathlib import Path
 from time import perf_counter
@@ -49,6 +52,8 @@ PARQUET_COLUMN_ORDER = [
     "justificativa_texto",
     "justificativa_data_postagem",
     "justificativa_autor_identificador",
+    "entrega_data_baixa",
+    "entrega_autor_baixa_identificador",
 ]
 
 DATE_COLS = [
@@ -61,6 +66,7 @@ DATETIME_COLS = [
     "documento_data_validade",
     "documento_data_postagem",
     "justificativa_data_postagem",
+    "entrega_data_baixa",
 ]
 
 INTEGER_COLS = [
@@ -77,8 +83,196 @@ PANDAS_TIMESTAMP_MIN = pd.Timestamp.min
 PANDAS_TIMESTAMP_MAX = pd.Timestamp.max
 
 
-SQL_SELECT = r"""
-with parametros as not materialized (
+SQL_AUTORES_ENTREGAS = r"""
+-- Reaproveita a mesma pendencia quando ela se aplica a mais de um colaborador.
+pendencias_para_entregas as materialized (
+    select distinct pendencia_id, _contrato_project_id as projeto_id, contratada_identificador, pendencia_criada_em
+    from pendencias_alvo
+),
+comentarios_operadores as materialized (
+    select COM.id, PB.pendencia_id, PB.projeto_id, PB.contratada_identificador,
+           COM.author, COM.email, COM.created_at, COM.message,
+           (lower(COM.email) like '%%@bernhoeft%%' or lower(COM.email) like '%%@bexup%%') as interno,
+           (
+               select HIST.created_at
+               from pendency_history as HIST
+               where HIST.pendency_id = COM.pendency_id
+                 and HIST.created_at > COM.created_at
+                 and HIST.deleted = false
+                 and HIST.description in ('Mudou o status para: Em aberto',
+                                          'Mudou o status para: Concluído',
+                                          'Mudou o status para: Não se aplica',
+                                          'Mudou o status para: Pré-reprovado')
+               order by HIST.created_at asc, HIST.id asc
+               limit 1
+           ) as baixa_data_historico
+    from pendencias_para_entregas as PB
+    inner join pendency_comment as COM on COM.pendency_id = PB.pendencia_id and COM.deleted = false
+),
+chaves_operadores as (
+    select distinct projeto_id, contratada_identificador, author
+    from comentarios_operadores
+    where author is not null
+),
+contas_validas as not materialized (
+    select id, name, email
+    from account
+    where deleted = false and not (active = false and uid is null) and email <> ''
+),
+operadores_contratante_email as materialized (
+    select ACC.email, min(ACC.id) as account_id
+    from parametros as PAR
+    inner join account_company as AC on AC.company_id = PAR.company_id and AC.deleted = false
+    inner join contas_validas as ACC on ACC.id = AC.account_id
+    group by ACC.email
+),
+escopos_contratadas as (
+    select distinct projeto_id, contratada_identificador from pendencias_para_entregas
+),
+operadores_contratada_email as materialized (
+    select E.projeto_id, E.contratada_identificador, ACC.email, min(ACC.id) as account_id
+    from escopos_contratadas as E
+    inner join project_company_account as PCA on PCA.project_id = E.projeto_id
+             and PCA.provider_id = E.contratada_identificador and PCA.deleted = false
+    inner join contas_validas as ACC on ACC.id = PCA.account_id
+    group by E.projeto_id, E.contratada_identificador, ACC.email
+),
+operadores_elegiveis as materialized (
+    select CH.projeto_id, CH.contratada_identificador, CH.author, ACC.email, ACC.id as account_id
+    from chaves_operadores as CH
+    inner join contas_validas as ACC on ACC.name = CH.author
+    cross join parametros as PAR
+    where exists (
+        select 1 from account_company as AC
+        where AC.account_id = ACC.id and AC.company_id = PAR.company_id and AC.deleted = false
+    ) or exists (
+        select 1 from project_company_account as PCA
+        where PCA.account_id = ACC.id
+          and PCA.project_id = CH.projeto_id
+          and PCA.provider_id = CH.contratada_identificador
+          and PCA.deleted = false
+    )
+),
+operadores_por_nome as (
+    select projeto_id, contratada_identificador, author, min(account_id) as account_id
+    from operadores_elegiveis
+    group by projeto_id, contratada_identificador, author
+),
+operadores_por_nome_e_email as (
+    select projeto_id, contratada_identificador, author, email, min(account_id) as account_id
+    from operadores_elegiveis
+    group by projeto_id, contratada_identificador, author, email
+),
+dados_comentarios as materialized (
+    select COM.id,
+           coalesce(cast(coalesce(NE.account_id, NM.account_id) as text), PAR.usuario_migracao)
+               as justificativa_autor_identificador,
+           coalesce(COM.baixa_data_historico, case when COM.interno then COM.created_at + interval '1 minute' end)
+               as entrega_data_baixa,
+           case when COM.baixa_data_historico is not null or COM.interno then
+               coalesce(cast(least(EC.account_id, EP.account_id) as text), PAR.usuario_migracao)
+           end as entrega_autor_baixa_identificador
+    from comentarios_operadores as COM
+    cross join parametros as PAR
+    left join operadores_por_nome as NM on NM.author = COM.author
+             and NM.projeto_id = COM.projeto_id and NM.contratada_identificador = COM.contratada_identificador
+    left join operadores_por_nome_e_email as NE on NE.author = COM.author and NE.email = COM.email
+             and NE.projeto_id = COM.projeto_id and NE.contratada_identificador = COM.contratada_identificador
+    left join operadores_contratante_email as EC on EC.email = COM.email
+    left join operadores_contratada_email as EP on EP.email = COM.email
+             and EP.projeto_id = COM.projeto_id and EP.contratada_identificador = COM.contratada_identificador
+)
+"""
+
+
+REVISOES_DOCUMENTO_ANALISADO = "('PENDING', 'APPROVED', 'REJECTED')"
+
+SQL_ENTREGAS_PENDENCIA = rf"""
+datas_analise as materialized (
+    select PB.pendencia_id,
+           case when PB.pendencia_criada_em >= PAR.data_corte then (
+               select max(CKL.created_at)
+               from pendency_checklist_log as CKL
+               where CKL.pendency_id = PB.pendencia_id and CKL.deleted = false
+           ) else (
+               select max(HST.created_at)
+               from pendency_history as HST
+               where PB.pendencia_criada_em < PAR.data_corte
+                 and HST.pendency_id = PB.pendencia_id and HST.deleted = false
+                 and HST.description in ('Mudou o status para: Não se aplica',
+                                         'Mudou o status para: Concluído',
+                                         'Mudou o status para: Pré-reprovado',
+                                         'Mudou o status para: Em aberto')
+           ) end as analise_data
+    from pendencias_para_entregas as PB
+    cross join parametros as PAR
+),
+documentos_pendencia as materialized (
+    select DOC.pendency_id as pendencia_id, DOC.id, DOC.filename, DOC.bucket_doc_id,
+           DOC.size, DOC.issue_date, DOC.created_at, DOC.updated_at, DOC.document_review,
+           (
+               select LOG.id
+               from document_action_log as LOG
+               where DOC.document_review in {REVISOES_DOCUMENTO_ANALISADO}
+                 and LOG.document_id = DOC.id
+                 and LOG.action in ('CHANGE_REVIEW_TO_PENDING', 'CHANGE_REVIEW_TO_APPROVED', 'CHANGE_REVIEW_TO_REJECTED')
+                 and LOG.deleted = false
+               order by LOG.created_at desc nulls last, LOG.id desc
+               limit 1
+           ) as baixa_log_id
+    from pendencias_para_entregas as PB
+    inner join document as DOC on DOC.pendency_id = PB.pendencia_id and DOC.deleted = false
+),
+entregas as (
+    select DOC.pendencia_id,
+           'ARQUIVO'::text as analise_objeto_tipo_entrega,
+           DOC.created_at as data_postagem_resposta,
+           DOC.id as documento_identificador,
+           DOC.filename as documento_nome_arquivo,
+           DOC.bucket_doc_id::text as documento_caminho_storage,
+           DOC.size as documento_tamanho_arquivo,
+           DOC.issue_date as documento_data_emissao,
+           DOC.created_at as documento_data_postagem,
+           PAR.usuario_migracao as documento_autor_identificador,
+           null::integer as justificativa_identificador,
+           null::text as justificativa_texto,
+           null::timestamp as justificativa_data_postagem,
+           DOC.document_review::text as documento_revisao,
+           case when DOC.document_review in {REVISOES_DOCUMENTO_ANALISADO} then
+               case when BAIXA.id is not null then BAIXA.created_at else DOC.updated_at end
+           end as documento_data_baixa,
+           case when DOC.document_review in {REVISOES_DOCUMENTO_ANALISADO} then PAR.usuario_migracao
+           end as entrega_autor_baixa_sem_operador,
+           BAIXA.editor_account_current_email as entrega_autor_baixa_email
+    from documentos_pendencia as DOC
+    cross join parametros as PAR
+    left join document_action_log as BAIXA on BAIXA.id = DOC.baixa_log_id
+
+    union all
+
+    select COM.pendencia_id, 'JUSTIFICATIVA'::text, COM.created_at,
+           null::integer, null::text, null::text, null::integer, null::date,
+           null::timestamp, null::text,
+           COM.id, COM.message, COM.created_at, null::text,
+           null::timestamp, null::text, null::text
+    from comentarios_operadores as COM
+
+    union all
+
+    select PB.pendencia_id, 'SEM ENTREGA'::text, null::timestamp,
+           null::integer, null::text, null::text, null::integer, null::date,
+           null::timestamp, null::text,
+           null::integer, null::text, null::timestamp, null::text,
+           null::timestamp, null::text, null::text
+    from pendencias_para_entregas as PB
+    where not exists (select 1 from documentos_pendencia as DOC where DOC.pendencia_id = PB.pendencia_id)
+      and not exists (select 1 from comentarios_operadores as COM where COM.pendencia_id = PB.pendencia_id)
+)
+"""
+
+
+SQL_SELECT = "with " + CONTRATADAS_ENTRADA_CTE + r""",
+parametros as not materialized (
     select
         %(company_id)s::integer as company_id,
         %(project_ids)s::integer[] as project_ids,
@@ -98,8 +292,9 @@ contratadas_filtradas as materialized (
     from projetos_filtrados as PF
     inner join project_company as PCF on PCF.project_id = PF.id and PCF.deleted = false
     inner join company as CF on CF.id = PCF.company_id and CF.deleted = false
-    where %(contratada_cnpjs)s::text[] is not null
-      and regexp_replace(CF.cnpj, '[^0-9]', '', 'g') = any(%(contratada_cnpjs)s::text[])
+    inner join contratadas_entrada as F
+            on F.project_id = PCF.project_id
+           and F.cnpj = regexp_replace(CF.cnpj, '[^0-9]', '', 'g')
 ),
 
 tipos_atividade_sistema as (
@@ -118,21 +313,6 @@ pendencias_base as materialized (
         PCY.status as pendencia_status,
         PCY.expiration_date as documento_data_validade,
         PCY.pendency_id as analise_objeto_identificador,
-        case when PCY.created_at >= PAR.data_corte then (
-            select max(CKL.created_at)
-            from pendency_checklist_log as CKL
-            where CKL.pendency_id = PCY.id and CKL.deleted = false
-        ) else (
-            select max(HST.created_at)
-            from pendency_history as HST
-            where PCY.created_at < PAR.data_corte
-              and HST.pendency_id = PCY.id and HST.deleted = false
-              and HST.description in ('Mudou o status para: Não se aplica',
-                                      'Mudou o status para: Concluído',
-                                      'Mudou o status para: Pré-reprovado',
-                                      'Mudou o status para: Em aberto')
-        ) end as analise_data,
-
         SYP.type as system_pendency_type,
         TAT.system_pendency_id is not null as possui_tipo_atividade,
         case
@@ -146,10 +326,9 @@ pendencias_base as materialized (
         PRJ.start_date as projeto_data_inicio,
         PRJ.end_date as projeto_data_fim,
 
-        CTR.cnpj as contratante_cnpj,
+        CTR.cnpj /* cnpj_consolidavel */ as contratante_cnpj,
         CPN.id as contratada_identificador
     from projetos_filtrados as PRJ
-         cross join parametros as PAR
          inner join company as CTR
                  on CTR.id = PRJ.company_id
          inner join pendency as PCY
@@ -215,26 +394,24 @@ alvos_colaborador_base as (
     where PE.employee_id is not null
 ),
 
-contratos_colaborador as (
-    select distinct on (CTT.employee_id, CTT.project_id)
-        CTT.employee_id,
-        CTT.project_id,
-        CTT.created_at
-    from contract as CTT
-         inner join alvos_colaborador_base as ACB
-                 on ACB.employee_id = CTT.employee_id
-                and ACB.projeto_id = CTT.project_id
-    where CTT.deleted = false
-    order by CTT.employee_id, CTT.project_id, CTT.created_at desc nulls last, CTT.id desc
+contratos_colaborador as materialized (
+    select ACB.employee_id, ACB.projeto_id as project_id, CTT.created_at
+    from alvos_colaborador_base as ACB
+    cross join lateral (
+        select CTT.created_at
+        from contract as CTT
+        where CTT.employee_id = ACB.employee_id and CTT.project_id = ACB.projeto_id and CTT.deleted = false
+        order by CTT.created_at desc nulls last, CTT.id desc
+        limit 1
+    ) as CTT
 ),
 
-pendencias_alvo as not materialized (
+pendencias_alvo as materialized (
     select
         PB.pendencia_id,
         PB.plan_id,
         PB.pendencia_criada_em,
         PB.pendencia_status,
-        PB.analise_data,
         PB.documento_data_validade,
         PB.analise_objeto_identificador,
         PB.analise_objeto_tipo,
@@ -288,7 +465,6 @@ pendencias_alvo as not materialized (
         PB.plan_id,
         PB.pendencia_criada_em,
         PB.pendencia_status,
-        PB.analise_data,
         PB.documento_data_validade,
         PB.analise_objeto_identificador,
         PB.analise_objeto_tipo,
@@ -345,7 +521,6 @@ pendencias_alvo as not materialized (
         PB.plan_id,
         PB.pendencia_criada_em,
         PB.pendencia_status,
-        PB.analise_data,
         PB.documento_data_validade,
         PB.analise_objeto_identificador,
         PB.analise_objeto_tipo,
@@ -379,7 +554,8 @@ pendencias_alvo as not materialized (
           where PE.pendency_id = PB.pendencia_id
       )
       and PB.possui_tipo_atividade = false
-)
+),
+""" + SQL_AUTORES_ENTREGAS + "," + SQL_ENTREGAS_PENDENCIA + r"""
 
 select
     PA.contratante_cnpj,
@@ -400,11 +576,12 @@ select
     PA.analise_objeto_descricao,
     case
         when RES.analise_objeto_tipo_entrega = 'ARQUIVO'
+         and RES.documento_identificador is not null
          and nullif(trim(RES.documento_revisao), '') is null then 'NIL'
         else 'N/A'
     end as analise_objeto_conforme,
     RES.analise_objeto_tipo_entrega,
-    coalesce(PA.analise_data, RES.data_postagem_resposta, PA.pendencia_criada_em) as analise_data_analise,
+    coalesce(DAT.analise_data, RES.data_postagem_resposta, PA.pendencia_criada_em) as analise_data_analise,
     PAR.usuario_migracao as analise_autor_identificador,
     RES.documento_identificador,
     RES.documento_nome_arquivo,
@@ -419,58 +596,19 @@ select
     RES.justificativa_identificador,
     RES.justificativa_texto,
     RES.justificativa_data_postagem,
-    RES.justificativa_autor_identificador
+    AUT.justificativa_autor_identificador,
+    coalesce(AUT.entrega_data_baixa, RES.documento_data_baixa) as entrega_data_baixa,
+    coalesce(cast(least(EC.account_id, EP.account_id) as text),
+             AUT.entrega_autor_baixa_identificador, RES.entrega_autor_baixa_sem_operador)
+        as entrega_autor_baixa_identificador
 from pendencias_alvo as PA
      cross join parametros as PAR
-     inner join lateral (
-         -- Estes conjuntos ficam restritos a uma pendencia, nao ao bloco inteiro.
-         with documentos_pendencia as materialized (
-             select DOC.pendency_id as pendencia_id, DOC.id, DOC.filename, DOC.bucket_doc_id,
-                    DOC.size, DOC.issue_date, DOC.created_at, DOC.document_review
-             from document as DOC
-             where DOC.pendency_id = PA.pendencia_id and DOC.deleted = false
-         ),
-         justificativas_pendencia as materialized (
-             select HST.pendency_id as pendencia_id, HST.id, HST.message, HST.created_at
-             from pendency_history as HST
-             where HST.pendency_id = PA.pendencia_id
-               and HST.deleted = false and HST.message <> '' and HST.item_name is not null
-               and not exists (select 1 from documentos_pendencia)
-         )
-         select DOC.pendencia_id,
-                'ARQUIVO'::text as analise_objeto_tipo_entrega,
-                DOC.created_at as data_postagem_resposta,
-                DOC.id as documento_identificador,
-                DOC.filename as documento_nome_arquivo,
-                DOC.bucket_doc_id::text as documento_caminho_storage,
-                DOC.size as documento_tamanho_arquivo,
-                DOC.issue_date as documento_data_emissao,
-                DOC.created_at as documento_data_postagem,
-                PAR.usuario_migracao as documento_autor_identificador,
-                null::integer as justificativa_identificador,
-                null::text as justificativa_texto,
-                null::timestamp as justificativa_data_postagem,
-                null::text as justificativa_autor_identificador,
-                DOC.document_review::text as documento_revisao
-         from documentos_pendencia as DOC
-
-         union all
-
-         select HST.pendencia_id, 'JUSTIFICATIVA'::text, HST.created_at,
-                null::integer, null::text, null::text, null::integer, null::date,
-                null::timestamp, null::text,
-                HST.id, HST.message, HST.created_at, PAR.usuario_migracao, null::text
-         from justificativas_pendencia as HST
-
-         union all
-
-         select PA.pendencia_id, 'SEM ENTREGA'::text, null::timestamp,
-                null::integer, null::text, null::text, null::integer, null::date,
-                null::timestamp, null::text,
-                null::integer, null::text, null::timestamp, null::text, null::text
-         where not exists (select 1 from documentos_pendencia)
-           and not exists (select 1 from justificativas_pendencia)
-     ) as RES on true
+     inner join datas_analise as DAT on DAT.pendencia_id = PA.pendencia_id
+     inner join entregas as RES on RES.pendencia_id = PA.pendencia_id
+     left join dados_comentarios as AUT on AUT.id = RES.justificativa_identificador
+     left join operadores_contratante_email as EC on EC.email = RES.entrega_autor_baixa_email
+     left join operadores_contratada_email as EP on EP.email = RES.entrega_autor_baixa_email
+              and EP.projeto_id = PA._contrato_project_id and EP.contratada_identificador = PA.contratada_identificador
 """
 
 
@@ -535,6 +673,10 @@ def parse_args() -> argparse.Namespace:
         type=int,
         default=int(os.getenv("MIGRACAO_ANALISES_PROJECT_BLOCK_SIZE", "50")),
         help="Quantidade de projetos por bloco na geracao de analises. Use 0 para executar a empresa inteira em uma unica query.",
+    )
+    p.add_argument(
+        "--workers", type=int, choices=range(1, 5), default=1,
+        help="Consultas de analises em paralelo (1 a 4). Requer projetos por bloco maior que zero.",
     )
     p.add_argument(
         "--parquet-compression",
@@ -637,6 +779,8 @@ def build_parquet_schema(pa):
         ("justificativa_texto", pa.string()),
         ("justificativa_data_postagem", pa.timestamp("ns")),
         ("justificativa_autor_identificador", pa.string()),
+        ("entrega_data_baixa", pa.timestamp("ns")),
+        ("entrega_autor_baixa_identificador", pa.string()),
     ])
 
 
@@ -757,7 +901,7 @@ def build_project_blocks(conn, args: argparse.Namespace) -> list[list[int] | Non
         return [None]
 
     with conn.cursor() as cur:
-        cur.execute(PROJECT_IDS_SQL, {"company_id": args.company_id, "project_names": args.project_names, "pendency_ids": args.pendency_ids, "contratada_cnpjs": args.contratada_cnpjs, "considerar_inactive": args.considerar_inactive})
+        cur.execute(PROJECT_IDS_SQL, {"company_id": args.company_id, "project_names": args.project_names, "pendency_ids": args.pendency_ids, "contratada_cnpjs": args.contratada_cnpjs, "contratada_project_ids": args.contratada_project_ids, "considerar_inactive": args.considerar_inactive})
         project_ids = [row[0] for row in cur.fetchall()]
 
     if not project_ids:
@@ -766,13 +910,45 @@ def build_project_blocks(conn, args: argparse.Namespace) -> list[list[int] | Non
     return list(chunked(project_ids, args.project_block_size))
 
 
+def iter_analysis_block(conn, block_index, block_count, project_ids, sql, params, fetch_size):
+    started_block = perf_counter()
+    if project_ids is None:
+        logger.info("Bloco %s/%s: empresa inteira.", block_index, block_count)
+    else:
+        logger.info("Bloco %s/%s: %s projeto(s), project_id %s a %s.",
+                    block_index, block_count, len(project_ids), project_ids[0], project_ids[-1])
+    block_rows = 0
+    block_read = 0.0
+    with conn.cursor(name=f"export_analises_{os.getpid()}_{block_index}") as cur:
+        cur.itersize = fetch_size
+        cur.execute(sql, dict(params, project_ids=project_ids))
+        while True:
+            started = perf_counter()
+            rows = cur.fetchmany(fetch_size)
+            read_seconds = perf_counter() - started
+            block_read += read_seconds
+            block_rows += len(rows)
+            logger.info("Busca PostgreSQL: bloco %s/%s; %s linhas; %.3fs",
+                        block_index, block_count, len(rows), read_seconds)
+            columns = [desc[0] for desc in cur.description] if rows else None
+            yield rows, columns, read_seconds
+            if not rows:
+                break
+    logger.info("Bloco %s/%s lido: %s linhas; total: %.3fs; buscas PostgreSQL: %.3fs",
+                block_index, block_count, block_rows, perf_counter() - started_block, block_read)
+
+
 def export_to_parquet(args: argparse.Namespace, out_path: Path) -> None:
+    started_export = perf_counter()
     if args.batch_size <= 0:
         raise ValueError("--batch-size precisa ser maior que zero.")
     if args.fetch_size <= 0:
         raise ValueError("--fetch-size precisa ser maior que zero.")
     if args.project_block_size < 0:
         raise ValueError("--project-block-size precisa ser maior ou igual a zero.")
+    workers = args.workers
+    if not 1 <= workers <= 4 or (workers > 1 and not args.project_block_size):
+        raise ValueError("--workers deve estar entre 1 e 4; acima de 1 requer --project-block-size maior que zero.")
 
     psycopg2 = load_psycopg2_module()
     pa, pq = load_pyarrow_modules()
@@ -787,7 +963,6 @@ def export_to_parquet(args: argparse.Namespace, out_path: Path) -> None:
     writer = None
     total_rows = 0
     fetch_size = min(args.batch_size, args.fetch_size)
-    sql_select = SQL_SELECT.strip().rstrip(";")
     batch_rows = []
     batch_columns = None
     timings = dict(leitura=0.0, dataframe=0.0, normalizacao=0.0, arrow=0.0, escrita=0.0)
@@ -819,8 +994,12 @@ def export_to_parquet(args: argparse.Namespace, out_path: Path) -> None:
 
     try:
         logger.info("Conectando no PostgreSQL...")
-        with psycopg2.connect(**connect_kwargs) as conn:
-            conn.set_session(readonly=True)
+        # Mantem o snapshot disponivel para os leitores sem COMMIT no encerramento.
+        with closing(psycopg2.connect(**connect_kwargs)) as conn:
+            if workers > 1:
+                conn.set_session(readonly=True, isolation_level="REPEATABLE READ")
+            else:
+                conn.set_session(readonly=True)
             project_blocks = build_project_blocks(conn, args)
 
             if args.project_block_size > 0:
@@ -839,61 +1018,44 @@ def export_to_parquet(args: argparse.Namespace, out_path: Path) -> None:
                 )
 
             writer = pq.ParquetWriter(tmp_path, schema, compression=compression)
-            for block_index, project_ids in enumerate(project_blocks, start=1):
-                block_started = perf_counter()
-                block_read_started = timings["leitura"]
-                cursor_name = f"export_analises_{os.getpid()}_{block_index}"
-                params = {"company_id": args.company_id, "project_ids": project_ids, "project_names": args.project_names, "pendency_ids": args.pendency_ids, "contratada_cnpjs": args.contratada_cnpjs, "considerar_inactive": args.considerar_inactive}
-                if project_ids is None:
-                    logger.info("Bloco %s/%s: empresa inteira.", block_index, len(project_blocks))
-                else:
-                    logger.info(
-                        "Bloco %s/%s: %s projeto(s), project_id %s a %s.",
-                        block_index,
-                        len(project_blocks),
-                        len(project_ids),
-                        project_ids[0],
-                        project_ids[-1],
-                    )
+            params = {"company_id": args.company_id, "project_names": args.project_names, "pendency_ids": args.pendency_ids,
+                      "contratada_cnpjs": args.contratada_cnpjs, "contratada_project_ids": args.contratada_project_ids,
+                      "considerar_inactive": args.considerar_inactive}
 
-                with conn.cursor(name=cursor_name) as cur:
-                    cur.itersize = fetch_size
-                    cur.execute(sql_select, params)
+            def read_block(connection, index, ids):
+                return iter_analysis_block(connection, index, len(project_blocks), ids, sql_select, params, fetch_size)
 
-                    block_rows = 0
-                    while True:
-                        started = perf_counter()
-                        rows = cur.fetchmany(fetch_size)
-                        read_seconds = perf_counter() - started
-                        timings["leitura"] += read_seconds
-                        logger.info(
-                            "Busca PostgreSQL: bloco %s/%s; %s linhas; %.3fs",
-                            block_index, len(project_blocks), len(rows), read_seconds,
-                        )
-                        if not rows:
-                            break
+            sql_select, params = consolidated_export_query(SQL_SELECT.strip().rstrip(";"), args, params)
+            parallel = min(workers, len(project_blocks))
+            if parallel > 1:
+                logger.info("Consultas simultaneas de analises: %s. Os tempos de leitura podem se sobrepor.", parallel)
+                with conn.cursor() as cur:
+                    cur.execute("SELECT pg_export_snapshot()")
+                    snapshot = cur.fetchone()[0]
+                worker_connect_kwargs = {"connect_timeout": 15, **connect_kwargs}
+                batches = iter_parallel_project_batches(lambda: psycopg2.connect(**worker_connect_kwargs),
+                                                        snapshot, parallel, project_blocks, read_block)
+            else:
+                batches = (batch for index, ids in enumerate(project_blocks, start=1)
+                           for batch in read_block(conn, index, ids))
 
-                        cols = [desc[0] for desc in cur.description]
-                        if batch_columns is None:
-                            batch_columns = cols
-                        elif cols != batch_columns:
-                            raise RuntimeError("As colunas retornadas mudaram entre os blocos da exportacao.")
-                        block_rows += len(rows)
-                        # A busca e a escrita sao independentes; o buffer continua entre projetos.
-                        offset = 0
-                        while offset < len(rows):
-                            count = min(args.batch_size - len(batch_rows), len(rows) - offset)
-                            batch_rows.extend(rows[offset:offset + count])
-                            offset += count
-                            if len(batch_rows) == args.batch_size:
-                                write_batch(batch_rows, batch_columns)
-                                batch_rows.clear()
-
-                logger.info(
-                    "Bloco %s/%s lido: %s linhas; total: %.3fs; buscas PostgreSQL: %.3fs",
-                    block_index, len(project_blocks), block_rows,
-                    perf_counter() - block_started, timings["leitura"] - block_read_started,
-                )
+            with closing(batches) as stream:
+                for rows, columns, read_seconds in stream:
+                    timings["leitura"] += read_seconds
+                    if not rows:
+                        continue
+                    if batch_columns is None:
+                        batch_columns = columns
+                    elif columns != batch_columns:
+                        raise RuntimeError("As colunas retornadas mudaram entre os blocos da exportacao.")
+                    offset = 0
+                    while offset < len(rows):
+                        count = min(args.batch_size - len(batch_rows), len(rows) - offset)
+                        batch_rows.extend(rows[offset:offset + count])
+                        offset += count
+                        if len(batch_rows) == args.batch_size:
+                            write_batch(batch_rows, batch_columns)
+                            batch_rows.clear()
 
             if batch_rows:
                 write_batch(batch_rows, batch_columns)
@@ -917,6 +1079,8 @@ def export_to_parquet(args: argparse.Namespace, out_path: Path) -> None:
         tmp_path.replace(out_path)
 
     logger.info("Linhas retornadas: %s", total_rows)
+    elapsed = perf_counter() - started_export
+    logger.info("Vazao media da exportacao: %.0f registros/s em %.3fs.", total_rows / elapsed, elapsed)
     logger.info(
         "Tempos acumulados: leitura PostgreSQL: %.3fs; dataframe: %.3fs; normalizacao: %.3fs; Arrow: %.3fs; escrita Parquet: %.3fs",
         timings["leitura"], timings["dataframe"], timings["normalizacao"], timings["arrow"], timings["escrita"],

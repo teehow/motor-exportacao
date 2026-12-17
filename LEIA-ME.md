@@ -46,7 +46,31 @@ Os numeros de chamados e de empresa foram retirados dos nomes. As consultas e re
 
 Use os arquivos corretos do cliente; consulte `dados/LEIA-ME.md`. Filtros opcionais em branco nao restringem a exportacao. `grupoAreas.csv` e exigido em contratos e `grupos.csv` em riscos. Copie os seus arquivos para `dados` ou selecione outra pasta no painel.
 
-O CSV de troca de contratos usa `project_id;contrato_numero;project.name;contratada`, com a quarta coluna opcional. O CSV de operadores usa `project_company_account.id`, sem exigir PCA.deleted=false para os IDs selecionados. Os demais filtros existentes foram mantidos.
+O CSV de troca de contratos usa `project_id;contrato_numero;project.name;contratada`, com a quarta coluna opcional. O filtro de contratadas usa duas colunas `cnpj;project-id`, respeitando o par de cada linha; arquivos com somente CNPJ nao sao aceitos. O CSV de operadores usa `project_company_account.id`, sem exigir PCA.deleted=false para os IDs selecionados. Os demais filtros existentes foram mantidos.
+
+## Risco padrao opcional
+
+Preencha os dois campos de Risco padrao no painel, na aba Filtros e arquivos, ou informe
+`--risco-padrao-descricao "Sem risco"` e `--risco-padrao-analise-id "1, 2"` no executor
+ou no exportador direto. Sem os dois parametros, a exportacao padrao nao muda;
+informar apenas um gera erro.
+
+Com a opcao ativa, a atividade 0 so e gerada para vinculos elegiveis em
+Colaboradores no mesmo projeto e contratada, e apenas para grupos sem risco
+exportavel. O de/para de grupos e respeitado. Sem agenda, o grupo usa o de/para
+do projeto ou `MF - MOM`. O filtro de pendencias vale para os riscos reais e
+para a elegibilidade do colaborador. Para cada grupo elegivel, sai uma linha com
+a mesma descricao por ID informado, mesmo que o ID nao esteja no CSV de pendencias.
+Separe os IDs por virgula, espaco ou ponto e virgula. IDs repetidos so geram uma linha.
+
+Em **Inclusao de riscos (.xlsx)**, ou com `--riscos-inclusao-xlsx caminho.xlsx`,
+selecione opcionalmente uma planilha com o cabecalho dos oito campos do Parquet
+de riscos na primeira aba. Somente os registros de contratos e contratadas no
+escopo da exportacao sao acrescentados. A descricao e o grupo informados na
+planilha sao mantidos. Copias identicas sao removidas, e um risco real da planilha
+substitui o risco padrao (atividade 0) do mesmo contratante, contrato, contratada,
+colaborador e grupo, mesmo quando os IDs de objeto diferem. Colunas extras da
+planilha nao sao importadas.
 
 ## Execucao e relatorios
 
@@ -58,7 +82,22 @@ O painel permite execucao completa, exportacao ou importacao, com selecao de gru
 
 Para somente importar, selecione a pasta dos Parquets existentes. Para varias empresas, ela deve conter subpastas `company_ID`.
 
-Limpeza do destino e desmarcada por padrao e exige confirmacao. O painel so envia o CNPJ ao importador quando a limpeza esta marcada. O mesmo CNPJ pode ser usado para criticas sem solicitar limpeza. Cancelar nao reverte dados ja gravados. Logs e relatorios podem conter dados pessoais do cliente e devem ser protegidos.
+Na importacao de analises, procedimentos e riscos, registros de colaboradores sem
+vinculo em `dbo.migracao_colaborador` no mesmo contratante, contrato e contratada
+sao ignorados e contabilizados no relatorio. Analises e procedimentos de empresa
+sem identificador de colaborador continuam sendo importados.
+
+Limpeza do destino e desmarcada por padrao e exige confirmacao. Em **CNPJ(s) dos contratantes**, informe um ou mais CNPJs separados por virgula, ponto e virgula ou espaco, com ou sem mascara. O painel so envia a lista ao importador quando a limpeza esta marcada. Para criticas, gera um relatorio por CNPJ sem exigir limpeza. A lista nao substitui os Company IDs. Cancelar nao reverte dados ja gravados. Logs e relatorios podem conter dados pessoais do cliente e devem ser protegidos.
+
+Preencha **CNPJ de consolidacao** (CLI: `--consolidar-cnpj`) para gravar um unico CNPJ
+nos Parquets, somente no lugar dos CNPJs informados como origem. Sem o parametro,
+a exportacao e a importacao seguem como antes. Depois de todas as importacoes, em
+uma transacao, as nove tabelas de migracao tem os CNPJs de origem remanescentes
+atualizados antes da verificacao de duplicidades no CNPJ final. Sao removidas
+copias idênticas nos dados exportados, ignorando metadados de migracao e
+preservando registros com `migracao_status = 3`. Com a opcao, as criticas usam o CNPJ
+final. A consolidacao no SQL Server nao pode ser combinada com o filtro CSV de
+importacao por contratada e contrato.
 
 Perfis JSON nao guardam senhas. Informe as senhas novamente na interface. Nao compartilhe a pasta de trabalho inteira depois de usa-la: redistribua o ZIP original limpo ou gere outro com `empacotar.py`.
 
@@ -76,7 +115,7 @@ No CMD, use `"Executar Migracao.cmd" --help`. No PowerShell, use `& ".\Executar 
 
 O executor completo aceita `--source-host`, `--source-port`, `--source-db`, `--source-user`, `--source-sslmode` e os equivalentes `--sqlserver-*`. Senhas podem ser informadas por `BEX_SOURCE_PASSWORD` e `GRT_MIGRACAO_PASSWORD`, evitando inclui-las na linha de comando. `--dry-run` oculta as senhas ao mostrar comandos.
 
-Atencao: no executor de terminal, o comportamento legado de `--contratante-cnpj` inclui limpeza do contratante no importador. No painel, a limpeza e controlada pela opcao explicita de limpeza.
+Atencao: no executor de terminal, `--contratante-cnpj 00000001000100 12345678000100` solicita limpeza no importador para os CNPJs informados, mesmo sem `--truncate`, exceto quando usado o filtro CSV de importacao. No painel, a limpeza e controlada pela opcao explicita de limpeza.
 
 ## Recriar a distribuicao
 

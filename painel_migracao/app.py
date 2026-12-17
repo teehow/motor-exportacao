@@ -154,7 +154,7 @@ class App(tk.Tk):
         tree_frame = ttk.Frame(execution)
         tree_frame.pack(fill='both', expand=True)
         self.tree = ttk.Treeview(tree_frame, columns=columns, show='headings', height=10, selectmode='browse')
-        for key, label, width in zip(columns, ('Company', 'Etapa', 'Grupo', 'Status', 'Inicio', 'Tempo', 'Registros'), (78, 108, 160, 118, 96, 82, 120)):
+        for key, label, width in zip(columns, ('Company ID / CNPJ', 'Etapa', 'Grupo', 'Status', 'Inicio', 'Tempo', 'Registros'), (124, 108, 160, 118, 96, 82, 120)):
             self.tree.heading(key, text=label)
             self.tree.column(key, width=width, minwidth=65, anchor='e' if key == 'records' else 'w')
         bar = ttk.Scrollbar(tree_frame, orient='vertical', command=self.tree.yview)
@@ -198,17 +198,18 @@ class App(tk.Tk):
     def general(self, body):
         self.field(body, 'Modo', 'mode', 0, options=('Completa', 'Somente exportacao', 'Somente importacao'))
         self.field(body, 'Company ID(s)', 'company_ids', 1)
-        self.field(body, 'CNPJ do contratante', 'cnpj', 2)
-        self.section(body, 'Grupos de dados', 3)
+        self.field(body, 'CNPJ(s) dos contratantes', 'cnpj', 2)
+        self.field(body, 'CNPJ de consolidação (opcional)', 'consolidar_cnpj', 3)
+        self.section(body, 'Grupos de dados', 4)
         groups = ttk.Frame(body)
-        groups.grid(row=4, column=0, columnspan=3, sticky='ew')
+        groups.grid(row=5, column=0, columnspan=3, sticky='ew')
         for index, group in enumerate(GROUPS):
             self.check(groups, group.replace('_', ' ').capitalize(), 'group.' + group, index // 3, index % 3, 1)
-        self.section(body, 'Execucao', 5)
-        self.check(body, 'Considerar pendencias inativadas', 'considerar_inactive', 6)
-        self.check(body, 'Limpar registros existentes no destino', 'cleanup', 7)
-        self.check(body, 'Processar criticas ao final', 'criticas', 8)
-        self.check(body, 'Simulacao (sem executar scripts ou bancos)', 'simulate', 9)
+        self.section(body, 'Execucao', 6)
+        self.check(body, 'Considerar pendencias inativadas', 'considerar_inactive', 7)
+        self.check(body, 'Limpar registros existentes no destino', 'cleanup', 8)
+        self.check(body, 'Processar criticas ao final', 'criticas', 9)
+        self.check(body, 'Simulacao (sem executar scripts ou bancos)', 'simulate', 10)
 
     def connections(self, body):
         body.columnconfigure(0, weight=1)
@@ -239,19 +240,24 @@ class App(tk.Tk):
         for row, (label, key, kind) in enumerate((('Python da migracao', 'python', 'python'), ('Scripts do motor', 'script_dir', 'dir'), ('Saida e relatorios', 'output_dir', 'dir'), ('Parquets para importacao', 'import_dir', 'dir')), 1):
             self.field(body, label, key, row, browse=kind)
         self.section(body, 'Filtros opcionais (CSV)', 5)
-        labels = ('Projetos | project.name', 'Pendencias | pendency.pendency_id', 'Contratadas | company.cnpj', 'Operadores | project_company_account.id', 'Troca do numero do contrato | project_id')
+        labels = ('Projetos | project.name', 'Pendencias | pendency.pendency_id', 'Contratadas | cnpj + project-id', 'Operadores | project_company_account.id', 'Troca do numero do contrato | project_id')
         for row, (key, label) in enumerate(zip(('project_data', 'pendency_data', 'contratada_data', 'project_company_account_data', 'troca_contrato_numero'), labels), 6):
             self.field(body, label, 'filters.' + key, row, browse='csv')
-        self.section(body, 'Mapeamentos (CSV)', 11)
-        self.field(body, 'Grupo e area de contratos', 'grupoareas_csv', 12, browse='csv')
-        self.field(body, 'Grupo de riscos', 'grupos_csv', 13, browse='csv')
+        self.field(body, 'Importacao | contratada + contrato', 'filters.import_contract_data', 11, browse='csv')
+        self.section(body, 'Mapeamentos (CSV)', 12)
+        self.field(body, 'Grupo e area de contratos', 'grupoareas_csv', 13, browse='csv')
+        self.field(body, 'Grupo de riscos', 'grupos_csv', 14, browse='csv')
+        self.section(body, 'Risco padrao (opcional)', 15)
+        self.field(body, 'Descricao do risco', 'risco_padrao.descricao', 16)
+        self.field(body, 'IDs dos objetos de analise', 'risco_padrao.analise_id', 17)
+        self.field(body, 'Inclusao de riscos (.xlsx)', 'riscos_inclusao_xlsx', 18, browse='xlsx')
 
     def tuning(self, body):
         fields = (
-            ('Analises', (('Lote de escrita', 'analises_batch_size'), ('Fetch PostgreSQL', 'analises_fetch_size'), ('Projetos por bloco', 'analises_project_block_size'), ('Compressao', 'analises_parquet_compression'))),
-            ('Colaboradores', (('Projetos por bloco', 'colaboradores_project_block_size'),)),
-            ('Procedimentos', (('Lote de escrita', 'procedimentos_batch_size'), ('Compressao', 'procedimentos_parquet_compression'))),
-            ('Riscos', (('Lote de leitura/escrita', 'riscos_chunksize'), ('Projetos por bloco', 'riscos_project_block_size'))),
+            ('Analises', (('Lote de escrita', 'analises_batch_size'), ('Fetch PostgreSQL', 'analises_fetch_size'), ('Projetos por bloco', 'analises_project_block_size'), ('Consultas em paralelo', 'analises_workers'), ('Compressao', 'analises_parquet_compression'))),
+            ('Colaboradores', (('Projetos por bloco', 'colaboradores_project_block_size'), ('Consultas em paralelo', 'colaboradores_workers'))),
+            ('Procedimentos', (('Lote de escrita', 'procedimentos_batch_size'), ('Fetch PostgreSQL', 'procedimentos_fetch_size'), ('Projetos por bloco', 'procedimentos_project_block_size'), ('Consultas em paralelo', 'procedimentos_workers'), ('Compressao', 'procedimentos_parquet_compression'))),
+            ('Riscos', (('Lote de leitura/escrita', 'riscos_chunksize'), ('Projetos por bloco', 'riscos_project_block_size'), ('Consultas em paralelo', 'riscos_workers'))),
             ('Demais exportacoes', (('Tamanho de lote', 'export_chunksize'), ('Compressao disponivel', 'export_compression'))),
             ('Importacao SQL Server', (('Tamanho de lote', 'import_chunksize'),)),
         )
@@ -260,7 +266,12 @@ class App(tk.Tk):
             self.section(body, label, row)
             row += 1
             for field, key in options:
-                self.field(body, field, 'tuning.' + key, row, options=('snappy', 'gzip', 'zstd', 'none') if key.endswith('compression') else None)
+                choices = None
+                if key.endswith('compression'):
+                    choices = ('snappy', 'gzip', 'zstd', 'none')
+                elif key.endswith('_workers'):
+                    choices = ('1', '2', '3', '4')
+                self.field(body, field, 'tuning.' + key, row, options=choices)
                 row += 1
         self.check(body, 'Fallback de importacao linha a linha', 'row_fallback', row)
 
@@ -268,7 +279,12 @@ class App(tk.Tk):
         if kind == 'dir':
             value = filedialog.askdirectory(parent=self, initialdir=self.var(key).get() or str(Path.home()))
         else:
-            value = filedialog.askopenfilename(parent=self, filetypes=[('CSV', '*.csv')] if kind == 'csv' else [('Python', '*.exe'), ('Todos', '*.*')])
+            filetypes = {
+                'csv': [('CSV', '*.csv')],
+                'xlsx': [('Planilha Excel', '*.xlsx')],
+                'python': [('Python', '*.exe'), ('Todos', '*.*')],
+            }
+            value = filedialog.askopenfilename(parent=self, filetypes=filetypes[kind])
         if value:
             self.var(key).set(value)
 
@@ -346,8 +362,18 @@ class App(tk.Tk):
         try:
             config = self.collect()
             validate(config)
+            if config['consolidar_cnpj'] and config['mode'] != 'Somente exportacao' and not config['simulate']:
+                if not messagebox.askyesno(
+                    'Confirmar consolidação de CNPJ',
+                    f"Origem: {config['cnpj']}\nDestino: {config['consolidar_cnpj']}\n\n"
+                    "Depois das importações, os CNPJs de origem ainda presentes nas tabelas de migração "
+                    "serão substituídos pelo destino e as cópias pendentes idênticas serão removidas.\n\n"
+                    "A etapa final abrange todas as tabelas de migração, mesmo as de grupos não selecionados. Continuar?",
+                    parent=self,
+                ):
+                    return
             if config['cleanup'] and config['mode'] != 'Somente exportacao' and not config['simulate']:
-                scope = f"CNPJ {config['cnpj']}" if config['cnpj'] else 'TODOS os contratantes dos grupos selecionados'
+                scope = f"CNPJ(s): {config['cnpj']}" if config['cnpj'] else 'TODOS os contratantes dos grupos selecionados'
                 if not messagebox.askyesno('Confirmar limpeza do SQL Server', f'Os registros existentes serao removidos conforme as regras do motor.\nEscopo: {scope}.\n\nDeseja continuar?', parent=self):
                     return
             self.run = MigrationRun(config, lambda kind, value: self.events.put((kind, value)))
@@ -372,14 +398,15 @@ class App(tk.Tk):
     def update_step(self, step):
         self.rows[step['id']] = step
         records = ('~ ' if step['partial'] and step['status'] == 'Executando' else '') + f"{step['records']:,}".replace(',', '.')
-        values = (step['company'], step['phase'], step['group'], step['status'], step['started_at'][11:19], duration(step['seconds']), records)
+        scope = step.get('cnpj', step['company'])
+        values = (scope, step['phase'], step['group'], step['status'], step['started_at'][11:19], duration(step['seconds']), records)
         if self.tree.exists(step['id']):
             self.tree.item(step['id'], values=values, tags=(step['status'],))
         else:
             self.tree.insert('', 'end', iid=step['id'], values=values, tags=(step['status'],))
         if step['status'] == 'Executando':
             self.tree.see(step['id'])
-            self.footer.set(f"{step['phase']} | {step['group']} | company {step['company']}")
+            self.footer.set(f"{step['phase']} | {step['group']} | {scope}")
         self.progress['value'] = sum(s['status'] in ('Concluido', 'Simulado', 'Com falhas') for s in self.rows.values())
 
     def poll(self):

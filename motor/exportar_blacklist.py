@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+from migracao_cnpj import consolidated_export_query
 from migracao_contrato_mapping import apply_contrato_mapping
 from migracao_export_dates import adjust_export_datetimes
 from migracao_sql_export import iter_sql_chunks
@@ -21,7 +22,7 @@ logger = logging.getLogger("export_contratos")
 
 SQL_SELECT = "with " + CONTRATADAS_CTE + r"""
 select
-		CPN.cnpj			as contratante_cnpj
+		CPN.cnpj /* cnpj_consolidavel */ as contratante_cnpj
 	,	RTE.id				as colaborador_identificador
 	,	RTE.document		as colaborador_cpf
 	,	RTE.rg				as colaborador_rg
@@ -104,7 +105,10 @@ def export_to_parquet(args: argparse.Namespace, out_path: Path):
 
     logger.info("Executando consulta...")
 
-    query = SQL_SELECT
+    query, params = consolidated_export_query(SQL_SELECT, args, {
+        "company_id": args.company_id, "project_names": args.project_names,
+        "contratada_cnpjs": args.contratada_cnpjs, "contratada_project_ids": args.contratada_project_ids,
+    })
 
     parquet_writer = None
     total = 0
@@ -112,7 +116,7 @@ def export_to_parquet(args: argparse.Namespace, out_path: Path):
     for chunk in iter_sql_chunks(
         query,
         conn,
-        params={"company_id": args.company_id, "project_names": args.project_names, "contratada_cnpjs": args.contratada_cnpjs},
+        params=params,
         chunksize=args.chunksize,
     ):
 

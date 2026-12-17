@@ -4,21 +4,31 @@
 from __future__ import annotations
 
 import argparse
+import json
 import math
+import os
 import re
 import traceback
 import unicodedata
 import urllib.parse
 import uuid
-from dataclasses import dataclass
-from datetime import date, datetime
+from contextlib import ExitStack, contextmanager
+from dataclasses import dataclass, field
+from datetime import date, datetime, time
+from decimal import Decimal
 from pathlib import Path
+from time import perf_counter
 from typing import Any
+from migracao_cnpj import add_contratante_cnpj_arg, cnpj_storage_values, normalize_contratante_cnpj_arg, parse_cnpjs
 from migracao_html_text import strip_html_text
+from migracao_import_filter import (
+    IMPORT_FILTER_COLUMNS, IMPORT_FILTER_EXEMPT, ImportContractPairs, add_import_filter_arg, load_import_contract_filter,
+)
 
 import pandas as pd
-from sqlalchemy import create_engine, text
-from sqlalchemy.engine import Engine
+from sqlalchemy import bindparam, create_engine, text
+from sqlalchemy.engine import Connection, Engine
+from sqlalchemy.exc import DBAPIError
 
 
 TARGET_TABLES = {
@@ -32,6 +42,13 @@ TARGET_TABLES = {
     "riscos": "dbo.migracao_risco",
     "procedimentos": "dbo.migracao_analise_procedimento",
 }
+JSON_BATCH_TABLES = {TARGET_TABLES[name] for name in ("analises", "procedimentos")}
+COLABORADOR_REFERENCE_GROUPS = {"analises", "procedimentos", "riscos"}
+COLABORADOR_REFERENCE_TABLES = {TARGET_TABLES[name] for name in COLABORADOR_REFERENCE_GROUPS}
+COLABORADOR_REFERENCE_COLUMNS = (
+    "contratante_cnpj", "contrato_numero", "contratada_identificador", "colaborador_identificador",
+)
+COLABORADOR_REFERENCE_PROJECTION = ", ".join(COLABORADOR_REFERENCE_COLUMNS[1:])
 
 
 @dataclass
@@ -42,6 +59,26 @@ class ImportStats:
     prepared_rows: int = 0
     inserted_rows: int = 0
     failed_rows: int = 0
+    missing_colaborador_rows: int = 0
+    timings: dict[str, float] = field(default_factory=dict)
+    json_legacy_fallback: bool = False
+
+
+@contextmanager
+def import_timing(label: str, totals: dict[str, float] | None = None, key: str = ""):
+    print(f"[TEMPO] {datetime.now():%Y-%m-%d %H:%M:%S} | INICIO | {label}", flush=True)
+    started = perf_counter()
+    status = "OK"
+    try:
+        yield
+    except BaseException:
+        status = "INTERROMPIDA"
+        raise
+    finally:
+        seconds = perf_counter() - started
+        if totals is not None:
+            totals[key] = totals.get(key, 0.0) + seconds
+        print(f"[TEMPO] {datetime.now():%Y-%m-%d %H:%M:%S} | FIM | {label} | {status} | {seconds:.3f}s", flush=True)
 
 
 def parse_args() -> argparse.Namespace:
@@ -65,11 +102,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--sqlserver-driver", default="ODBC Driver 17 for SQL Server")
 
     p.add_argument("--company-id", type=int, required=True)
-    p.add_argument(
-        "--contratante-cnpj",
-        default=None,
-        help="Quando informado, limita a limpeza aos registros com contratante_cnpj igual ao valor.",
-    )
+    add_contratante_cnpj_arg(p, "Quando informado, limita a limpeza aos CNPJs listados.")
     p.add_argument("--truncate", action="store_true")
     p.add_argument(
         "--only",
@@ -89,9 +122,22 @@ def parse_args() -> argparse.Namespace:
 
     p.add_argument("--chunksize", type=int, default=1000)
     p.add_argument("--row-fallback", action="store_true")
+    p.add_argument("--adiar-deduplicacao", action="store_true",
+                   help="Deixa a deduplicacao para a etapa de consolidacao de CNPJs.")
     p.add_argument("--error-dir", default="import_errors")
 
-    return p.parse_args()
+    add_import_filter_arg(p)
+    args = p.parse_args()
+    normalize_contratante_cnpj_arg(p, args)
+    args.import_contract_pairs = None
+    if args.import_contract_data is not None:
+        if args.truncate or args.contratante_cnpj is not None:
+            p.error("--import-contract-data nao pode ser usado com limpeza (--truncate ou --contratante-cnpj).")
+        try:
+            args.import_contract_pairs = load_import_contract_filter(args.import_contract_data)
+        except (OSError, ValueError) as exc:
+            p.error(str(exc))
+    return args
 
 
 def build_engine(args: argparse.Namespace) -> Engine:
@@ -113,6 +159,7 @@ def build_engine(args: argparse.Namespace) -> Engine:
         future=True,
         fast_executemany=True,
         pool_pre_ping=True,
+        hide_parameters=True,
     )
 
 
@@ -246,19 +293,14 @@ def delete_preserving_status_3(engine: Engine, table_name: str) -> None:
         conn.execute(text(f"DELETE FROM {table_name} WHERE ISNULL(migracao_status, 0) <> 3"))
 
 
-def normalize_cli_text(value: Any) -> str | None:
-    if value is None:
-        return None
-    text_value = str(value).strip()
-    return text_value or None
-
-
 def delete_by_contratante_cnpj(
     engine: Engine,
     table_name: str,
-    contratante_cnpj: str,
+    contratante_cnpjs: list[str],
     preserve_status_3: bool,
 ) -> None:
+    if not contratante_cnpjs:
+        return
     table_meta = get_table_columns(engine, table_name)
     table_cols = set(table_meta["COLUMN_NAME"].tolist())
     if "contratante_cnpj" not in table_cols:
@@ -268,24 +310,33 @@ def delete_by_contratante_cnpj(
         )
         return
 
-    where_parts = ["contratante_cnpj = :contratante_cnpj"]
+    where_parts = ["contratante_cnpj IN :cnpjs"]
     if preserve_status_3 and "migracao_status" in table_cols:
         where_parts.append("ISNULL(migracao_status, 0) <> 3")
 
-    sql = text(f"DELETE FROM {table_name} WHERE {' AND '.join(where_parts)}")
+    sql = text(f"DELETE FROM {table_name} WHERE {' AND '.join(where_parts)}").bindparams(
+        bindparam("cnpjs", expanding=True),
+    )
+    values = cnpj_storage_values(contratante_cnpjs)
+    rowcount = 0
     with engine.begin() as conn:
-        result = conn.execute(sql, {"contratante_cnpj": contratante_cnpj})
+        for start in range(0, len(values), 2000):
+            result = conn.execute(sql, {"cnpjs": values[start:start + 2000]})
+            if result.rowcount is None or result.rowcount < 0:
+                rowcount = None
+            elif rowcount is not None:
+                rowcount += result.rowcount
 
-    rowcount = result.rowcount if result.rowcount is not None and result.rowcount >= 0 else None
+    scope = ", ".join(contratante_cnpjs)
     status_msg = " preservando migracao_status = 3" if preserve_status_3 and "migracao_status" in table_cols else ""
     if rowcount is None:
         print(
-            f"[INFO] {table_name}: limpeza por contratante_cnpj={contratante_cnpj!r}{status_msg} finalizada."
+            f"[INFO] {table_name}: limpeza por CNPJ ({scope}){status_msg} finalizada."
         )
     else:
         print(
             f"[INFO] {table_name}: {rowcount} registro(s) removido(s) "
-            f"com contratante_cnpj={contratante_cnpj!r}{status_msg}."
+            f"para os CNPJs ({scope}){status_msg}."
         )
 
 
@@ -976,6 +1027,185 @@ def iter_parquet_batches(parquet_path: Path, batch_size: int):
         yield batch.to_pandas()
 
 
+def get_json_batch_types(engine: Engine, table_name: str, table_meta: pd.DataFrame) -> dict[str, str]:
+    # An INSERT trigger can observe all rows at once with INSERT ... SELECT.
+    sql = text("""
+        SELECT CASE
+            WHEN OBJECT_ID(:table_name, 'U') IS NULL THEN 'tabela nao visivel'
+            WHEN ISNULL((SELECT compatibility_level FROM sys.databases WHERE database_id = DB_ID()), 0) < 130
+                THEN 'compatibilidade SQL Server inferior a 130 ou nao visivel'
+            WHEN EXISTS (
+                SELECT 1 FROM sys.triggers AS t
+                JOIN sys.trigger_events AS e ON e.object_id = t.object_id
+                WHERE t.parent_id = OBJECT_ID(:table_name, 'U') AND t.is_disabled = 0 AND e.type_desc = 'INSERT'
+            ) THEN 'trigger de INSERT ativo'
+            ELSE 'OK'
+        END
+    """)
+    try:
+        with engine.connect() as conn:
+            reason = conn.execute(sql, {"table_name": table_name}).scalar_one()
+    except DBAPIError:
+        reason = "nao foi possivel verificar os metadados"
+
+    if reason != "OK":
+        print(f"[INFO] {table_name}: mantendo to_sql ({reason}).", flush=True)
+        return {}
+
+    scalar_types = {
+        "bigint", "int", "smallint", "tinyint", "bit", "real", "float", "uniqueidentifier",
+        "date", "datetime", "datetime2", "smalldatetime", "datetimeoffset", "time", "money", "smallmoney",
+    }
+    string_types = {"varchar", "nvarchar", "char", "nchar", "text", "ntext"}
+    result = {}
+    for row in table_meta.itertuples(index=False):
+        kind = row.DATA_TYPE.lower()
+        if kind in string_types or kind in {"decimal", "numeric"}:
+            # Let the destination enforce length and precision without an intermediate truncation.
+            result[row.COLUMN_NAME] = "nvarchar(max)"
+        elif kind in scalar_types:
+            if kind in {"datetime2", "datetimeoffset", "time"}:
+                kind += "(7)"
+            result[row.COLUMN_NAME] = kind
+    return result
+
+
+def make_json_batch_insert(engine: Engine, table_name: str, columns: pd.Index, json_types: dict[str, str]) -> str | None:
+    if columns.empty or any(col not in json_types for col in columns):
+        return None
+    quote = engine.dialect.identifier_preparer.quote_identifier
+    table = ".".join(quote(part) for part in table_name.split(".", 1))
+    names = ", ".join(quote(col) for col in columns)
+    projection = ", ".join(
+        f"{quote(col)} {json_types[col]} 'strict $[{idx}]'" for idx, col in enumerate(columns)
+    )
+    return f"INSERT INTO {table} ({names}) SELECT {names} FROM OPENJSON(CAST(? AS nvarchar(max))) WITH ({projection})"
+
+
+def encode_json_batch(chunk: pd.DataFrame, json_types: dict[str, str] | None = None) -> str:
+    column_types = [(json_types or {}).get(col) for col in chunk.columns]
+
+    def json_value(value: Any, sql_type: str | None) -> Any:
+        value = normalize_null(value)
+        if isinstance(value, datetime) and sql_type in {"datetime", "smalldatetime"}:
+            return value.isoformat(timespec="milliseconds")
+        if isinstance(value, (datetime, date, time)):
+            return value.isoformat()
+        if isinstance(value, (Decimal, uuid.UUID)):
+            return str(value)
+        if isinstance(value, bool):
+            return int(value)
+        if isinstance(value, float) and value.is_integer():
+            return int(value)
+        return value
+
+    rows = [tuple(json_value(value, sql_type) for value, sql_type in zip(row, column_types))
+            for row in chunk.itertuples(index=False, name=None)]
+    return json.dumps(rows, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
+
+
+class BatchCommitError(RuntimeError):
+    """The server may already have committed; never retry this batch automatically."""
+
+
+class JsonBatchDateError(RuntimeError):
+    """OPENJSON rejected a date and the transaction was rolled back."""
+
+
+def collaborator_identifier(value: Any) -> str:
+    if value is None or pd.isna(value):
+        return ""
+    raw = str(value).strip()
+    if "." in raw:
+        integral = re.fullmatch(r"([0-9]+)\.0+", raw)
+        if integral:
+            return integral[1]
+    return raw
+
+
+def collaborator_contract(value: Any) -> str:
+    # Match SQL Server's trailing-space padding without merging distinct contract numbers.
+    return value.rstrip(" ") if isinstance(value, str) else ""
+
+
+class ColaboradorImportFilter:
+    def __init__(self, engine: Engine):
+        self.engine = engine
+        self.keys_by_cnpj: dict[str, set[tuple[str, str, str]]] = {}
+
+    def keys_for(self, cnpj: str) -> set[tuple[str, str, str]]:
+        if cnpj not in self.keys_by_cnpj:
+            sql = text(f"""
+                SELECT {COLABORADOR_REFERENCE_PROJECTION}
+                FROM {TARGET_TABLES["colaboradores"]}
+                WHERE contratante_cnpj = :cnpj
+            """)
+            with self.engine.connect() as conn:
+                with conn.execute(sql, {"cnpj": cnpj}) as rows:
+                    self.keys_by_cnpj[cnpj] = {
+                        (collaborator_contract(contract), collaborator_identifier(provider), collaborator_identifier(worker))
+                        for contract, provider, worker in rows
+                    }
+        return self.keys_by_cnpj[cnpj]
+
+    def apply(self, frame: pd.DataFrame, object_types: pd.Series | None) -> pd.DataFrame:
+        missing = set(COLABORADOR_REFERENCE_COLUMNS).difference(frame.columns)
+        if missing:
+            raise ValueError("Validacao de migracao_colaborador exige: " + ", ".join(sorted(missing)))
+        values = (frame[col] for col in COLABORADOR_REFERENCE_COLUMNS)
+        tipos = object_types if object_types is not None else ("",) * len(frame)
+        keep = []
+        for cnpj, contract, provider, worker, tipo in zip(*values, tipos):
+            worker_key = collaborator_identifier(worker)
+            if not worker_key:
+                keep.append(isinstance(tipo, str) and tipo.strip().casefold() == "empresa")
+                continue
+            cnpj_key = collaborator_identifier(cnpj)
+            contract_key = collaborator_contract(contract)
+            provider_key = collaborator_identifier(provider)
+            keep.append(bool(cnpj_key and contract_key and provider_key) and
+                        (contract_key, provider_key, worker_key) in self.keys_for(cnpj_key))
+        return frame if all(keep) else frame.loc[keep]
+
+
+def insert_streaming_batch(engine: Engine, schema: str, table: str, chunk: pd.DataFrame,
+                           json_insert: str | None, label: str, timings: dict[str, float],
+                           json_types: dict[str, str] | None = None,
+                           connection: Connection | None = None) -> None:
+    payload = None
+    if json_insert is not None:
+        with import_timing(f"{label} | serializacao JSON", timings, "json"):
+            payload = encode_json_batch(chunk, json_types)
+
+    with ExitStack() as stack:
+        conn = connection
+        if conn is None:
+            with import_timing(f"{label} | conexao do lote", timings, "conexao_lote"):
+                conn = stack.enter_context(engine.connect())
+        transaction = conn.begin()
+        try:
+            if json_insert is not None:
+                with import_timing(f"{label} | INSERT OPENJSON", timings, "insert"):
+                    with conn.exec_driver_sql(json_insert, (payload,)) as result:
+                        if result.rowcount >= 0 and result.rowcount != len(chunk):
+                            raise RuntimeError(f"INSERT retornou {result.rowcount} linhas; esperado: {len(chunk)}.")
+            else:
+                with import_timing(f"{label} | to_sql", timings, "to_sql"):
+                    chunk.to_sql(name=table, con=conn, schema=schema, if_exists="append", index=False,
+                                 chunksize=len(chunk))
+        except BaseException as exc:
+            transaction.rollback()
+            if json_insert is not None and isinstance(exc, DBAPIError) and exc.orig.args[:1] == ("22007",):
+                raise JsonBatchDateError(str(exc.orig)) from exc
+            raise
+
+        try:
+            with import_timing(f"{label} | commit", timings, "commit"):
+                transaction.commit()
+        except Exception as exc:
+            raise BatchCommitError(f"{label}: falha no commit; confirme o lote no destino antes de repetir.") from exc
+
+
 def insert_dataframe(
     engine: Engine,
     table_name: str,
@@ -986,50 +1216,86 @@ def insert_dataframe(
     error_dir: Path,
     table_meta: pd.DataFrame | None = None,
     show_diagnostics: bool = True,
+    json_batch_types: dict[str, str] | None = None,
+    connection: Connection | None = None,
+    colaborador_filter: ColaboradorImportFilter | None = None,
 ) -> ImportStats:
     stats = ImportStats(table_name=table_name, parquet_name=parquet_name, read_rows=len(df), prepared_rows=len(df))
+    stage = f"{table_name} ({parquet_name})"
 
     if df.empty:
         print(f"[INFO] {table_name}: dataframe vazio, nada a inserir.")
         return stats
 
     if table_meta is None:
-        table_meta = get_table_columns(engine, table_name)
+        with import_timing(f"{stage} | metadados", stats.timings, "metadados"):
+            table_meta = get_table_columns(engine, table_name)
+    if table_name == TARGET_TABLES["analises"]:
+        for col in ("entrega_data_baixa", "entrega_autor_baixa_identificador"):
+            if col in df and df[col].notna().any() and col not in table_meta["COLUMN_NAME"].values:
+                raise ValueError(f"{table_name}: coluna {col} ausente no destino; a carga foi interrompida para nao perder a baixa das entregas.")
     if show_diagnostics:
         print_diagnostics(df, table_name, table_meta)
 
-    print(f"[INFO] {table_name}: iniciando prepare_for_insert...")
-    df_insert = prepare_for_insert(df, table_meta)
-    print(f"[INFO] {table_name}: prepare_for_insert finalizado com {len(df_insert)} linhas")
-
-    print(f"[INFO] {table_name}: iniciando validate_temporal_columns_by_table...")
-    validate_temporal_columns_by_table(df_insert, table_name, table_meta)
-    print(f"[INFO] {table_name}: validação temporal finalizada")
+    with import_timing(f"{stage} | preparacao de {len(df)} linhas", stats.timings, "preparacao"):
+        df_insert = prepare_for_insert(df, table_meta)
+    if table_name in COLABORADOR_REFERENCE_TABLES:
+        if colaborador_filter is None:
+            colaborador_filter = ColaboradorImportFilter(engine)
+        with import_timing(f"{stage} | vinculo em migracao_colaborador", stats.timings, "vinculo_colaborador"):
+            object_types = df.get("analise_objeto_tipo") if table_name in JSON_BATCH_TABLES else None
+            df_insert = colaborador_filter.apply(df_insert, object_types)
+        stats.prepared_rows = len(df_insert)
+        stats.missing_colaborador_rows = len(df) - len(df_insert)
+        if stats.missing_colaborador_rows:
+            print(f"[INFO] {stage}: {stats.missing_colaborador_rows} linha(s) ignorada(s) sem vinculo "
+                  "em dbo.migracao_colaborador.")
+        if df_insert.empty:
+            return stats
+    with import_timing(f"{stage} | validacao temporal", stats.timings, "validacao"):
+        validate_temporal_columns_by_table(df_insert, table_name, table_meta)
 
     schema, table = table_name.split(".", 1)
-
-    effective_chunksize = chunksize
-    if table_name == "dbo.migracao_analise":
-        effective_chunksize = min(chunksize, 1000)
-
+    supports_json_batch = table_name in JSON_BATCH_TABLES
+    json_insert = None
+    if supports_json_batch and json_batch_types:
+        json_insert = make_json_batch_insert(engine, table_name, df_insert.columns, json_batch_types)
+    method = "INSERT OPENJSON" if json_insert else "to_sql"
+    if supports_json_batch and json_batch_types and json_insert is None and show_diagnostics:
+        print(f"[INFO] {table_name}: mantendo to_sql (tipo de coluna nao suportado pelo lote JSON).", flush=True)
+    confirmed_rows = 0
     try:
         total = len(df_insert)
-        print(f"[INFO] {table_name}: iniciando to_sql com chunksize={effective_chunksize}...")
+        print(f"[INFO] {table_name}: iniciando {method} com chunksize={chunksize}...")
 
-        for start in range(0, total, effective_chunksize):
-            end = min(start + effective_chunksize, total)
+        for start in range(0, total, chunksize):
+            end = min(start + chunksize, total)
             chunk = df_insert.iloc[start:end].copy()
 
             print(f"[INFO] {table_name}: inserindo linhas {start + 1} até {end} de {total}...")
 
-            chunk.to_sql(
-                name=table,
-                con=engine,
-                schema=schema,
-                if_exists="append",
-                index=False,
-                chunksize=len(chunk),
-            )
+            if supports_json_batch:
+                label = f"{stage} | linhas {start + 1}-{end}"
+                try:
+                    insert_streaming_batch(engine, schema, table, chunk, json_insert, label,
+                                           stats.timings, json_batch_types, connection)
+                except JsonBatchDateError as exc:
+                    print(f"[WARN] {label}: lote OPENJSON desfeito; continuando com to_sql. {exc}", flush=True)
+                    json_insert = None
+                    stats.json_legacy_fallback = True
+                    insert_streaming_batch(engine, schema, table, chunk, None, label, stats.timings,
+                                           connection=connection)
+            else:
+                with import_timing(f"{stage} | to_sql + commit | linhas {start + 1}-{end}", stats.timings, "to_sql_commit"):
+                    chunk.to_sql(
+                        name=table,
+                        con=engine,
+                        schema=schema,
+                        if_exists="append",
+                        index=False,
+                        chunksize=len(chunk),
+                    )
+            confirmed_rows = end
 
         stats.inserted_rows = len(df_insert)
         print(f"[OK] {table_name}: {stats.inserted_rows} linhas inseridas.")
@@ -1038,30 +1304,31 @@ def insert_dataframe(
     except Exception as batch_error:
         print(f"[ERRO] Batch falhou em {table_name}: {batch_error}")
 
-        if not row_fallback:
+        if not row_fallback or isinstance(batch_error, BatchCommitError):
             raise
 
-        print(f"[INFO] Tentando fallback linha a linha em {table_name}...")
-        ok_rows = 0
+        print(f"[INFO] Tentando fallback linha a linha em {table_name}...", flush=True)
+        ok_rows = confirmed_rows
         error_rows: list[dict[str, Any]] = []
 
-        for idx in range(len(df_insert)):
-            row_df = df_insert.iloc[[idx]].copy()
-            try:
-                row_df.to_sql(
-                    name=table,
-                    con=engine,
-                    schema=schema,
-                    if_exists="append",
-                    index=False,
-                    chunksize=1,
-                )
-                ok_rows += 1
-            except Exception as row_error:
-                row_data = row_df.iloc[0].to_dict()
-                row_data["_error"] = str(row_error)
-                row_data["_trace"] = traceback.format_exc(limit=1)
-                error_rows.append(row_data)
+        with import_timing(f"{stage} | fallback linha a linha", stats.timings, "fallback"):
+            for idx in range(confirmed_rows, len(df_insert)):
+                row_df = df_insert.iloc[[idx]].copy()
+                try:
+                    row_df.to_sql(
+                        name=table,
+                        con=engine,
+                        schema=schema,
+                        if_exists="append",
+                        index=False,
+                        chunksize=1,
+                    )
+                    ok_rows += 1
+                except Exception as row_error:
+                    row_data = row_df.iloc[0].to_dict()
+                    row_data["_error"] = str(row_error)
+                    row_data["_trace"] = traceback.format_exc(limit=1)
+                    error_rows.append(row_data)
 
         stats.inserted_rows = ok_rows
         stats.failed_rows = len(error_rows)
@@ -1666,6 +1933,8 @@ def map_analises(df: pd.DataFrame, company_id: int) -> pd.DataFrame:
     out["justificativa_texto"] = src["justificativa_texto"] if "justificativa_texto" in src.columns else None
     out["justificativa_data_postagem"] = src["justificativa_data_postagem"] if "justificativa_data_postagem" in src.columns else None
     out["justificativa_autor_identificador"] = src["justificativa_autor_identificador"] if "justificativa_autor_identificador" in src.columns else None
+    out["entrega_data_baixa"] = src["entrega_data_baixa"] if "entrega_data_baixa" in src.columns else None
+    out["entrega_autor_baixa_identificador"] = src["entrega_autor_baixa_identificador"] if "entrega_autor_baixa_identificador" in src.columns else None
 
     now = pd.Timestamp.now().round("ms")
     out["migracao_guid"] = [str(uuid.uuid4()) for _ in range(len(out))]
@@ -1698,6 +1967,7 @@ def map_analises(df: pd.DataFrame, company_id: int) -> pd.DataFrame:
         "analise_data_analise",
         "documento_data_postagem",
         "justificativa_data_postagem",
+        "entrega_data_baixa",
         "migracao_data_status",
     ])
 
@@ -1752,6 +2022,8 @@ def map_analises(df: pd.DataFrame, company_id: int) -> pd.DataFrame:
         "justificativa_texto",
         "justificativa_data_postagem",
         "justificativa_autor_identificador",
+        "entrega_data_baixa",
+        "entrega_autor_baixa_identificador",
         "migracao_guid",
         "migracao_status",
         "migracao_data_status",
@@ -2022,6 +2294,18 @@ def map_riscos(df: pd.DataFrame, company_id: int) -> pd.DataFrame:
 # EXECUÇÃO
 # =========================
 
+def filter_import_contracts(df: pd.DataFrame, pairs: ImportContractPairs) -> pd.DataFrame:
+    missing = set(IMPORT_FILTER_COLUMNS).difference(df.columns)
+    if missing:
+        raise ValueError(f"Parquet sem colunas exigidas pelo filtro de importacao: {', '.join(sorted(missing))}.")
+    provider = df["contratada_identificador"]
+    identifiers = provider.astype("string").str.strip().fillna("")
+    if pd.api.types.is_float_dtype(provider.dtype):
+        identifiers = identifiers.str.replace(r"^([0-9]+)\.0+$", r"\1", regex=True)
+    contracts = df["contrato_numero"].astype("string").str.strip().fillna("")
+    return df.loc[[(identifier, contract) in pairs for identifier, contract in zip(identifiers, contracts)]]
+
+
 def process_parquet_streaming(
     engine: Engine,
     name: str,
@@ -2030,44 +2314,77 @@ def process_parquet_streaming(
     chunksize: int,
     row_fallback: bool,
     error_dir: Path,
+    contract_filter: ImportContractPairs | None = None,
 ) -> ImportStats:
     table_name = TARGET_TABLES[name]
     total = ImportStats(table_name=table_name, parquet_name=parquet_path.name)
     mapper = map_analises if name == "analises" else map_procedimentos
 
     print(f"[INFO] Lendo {name} em lotes de {chunksize} linhas: {parquet_path}")
-    table_meta = get_table_columns(engine, table_name)
+    with import_timing(f"{table_name} | metadados", total.timings, "metadados"):
+        table_meta = get_table_columns(engine, table_name)
+        json_batch_types = get_json_batch_types(engine, table_name, table_meta)
     diagnostics_printed = False
+    colaborador_filter = ColaboradorImportFilter(engine)
+    csv_selected_rows = 0
 
-    for batch_index, df_batch in enumerate(iter_parquet_batches(parquet_path, chunksize), start=1):
-        batch_rows = len(df_batch)
-        total.read_rows += batch_rows
+    with ExitStack() as stack:
+        connection = None
+        batches = iter_parquet_batches(parquet_path, chunksize)
+        batch_index = 0
+        while True:
+            batch_index += 1
+            with import_timing(f"{table_name} | leitura Parquet | lote {batch_index}", total.timings, "leitura"):
+                df_batch = next(batches, None)
+            if df_batch is None:
+                break
+            batch_rows = len(df_batch)
+            total.read_rows += batch_rows
+            if contract_filter is not None:
+                df_batch = filter_import_contracts(df_batch, contract_filter)
+                csv_selected_rows += len(df_batch)
 
-        if df_batch.empty:
-            continue
+            if df_batch.empty:
+                continue
 
-        print(f"[INFO] {name}: preparando lote {batch_index} com {batch_rows} linhas...")
-        df_mapped = mapper(df_batch, company_id)
-        total.prepared_rows += len(df_mapped)
+            print(f"[INFO] {name}: preparando lote {batch_index} com {len(df_batch)} linhas...")
+            with import_timing(f"{table_name} | mapeamento | lote {batch_index}", total.timings, "mapeamento"):
+                df_mapped = mapper(df_batch, company_id)
 
-        batch_stats = insert_dataframe(
-            engine=engine,
-            table_name=table_name,
-            parquet_name=f"{parquet_path.name}#lote-{batch_index}",
-            df=df_mapped,
-            chunksize=chunksize,
-            row_fallback=row_fallback,
-            error_dir=error_dir,
-            table_meta=table_meta,
-            show_diagnostics=not diagnostics_printed,
-        )
-        diagnostics_printed = True
-        total.inserted_rows += batch_stats.inserted_rows
-        total.failed_rows += batch_stats.failed_rows
+            if connection is None and name == "procedimentos":
+                with import_timing(f"{table_name} | conexao da carga", total.timings, "conexao_lote"):
+                    connection = stack.enter_context(engine.connect())
+            batch_stats = insert_dataframe(
+                engine=engine,
+                table_name=table_name,
+                parquet_name=f"{parquet_path.name}#lote-{batch_index}",
+                df=df_mapped,
+                chunksize=chunksize,
+                row_fallback=row_fallback,
+                error_dir=error_dir,
+                table_meta=table_meta,
+                show_diagnostics=not diagnostics_printed,
+                json_batch_types=json_batch_types,
+                connection=connection,
+                colaborador_filter=colaborador_filter,
+            )
+            diagnostics_printed = True
+            if batch_stats.json_legacy_fallback:
+                json_batch_types = None
+            total.prepared_rows += batch_stats.prepared_rows
+            total.inserted_rows += batch_stats.inserted_rows
+            total.failed_rows += batch_stats.failed_rows
+            total.missing_colaborador_rows += batch_stats.missing_colaborador_rows
+            for key, seconds in batch_stats.timings.items():
+                total.timings[key] = total.timings.get(key, 0.0) + seconds
 
     if total.read_rows == 0:
         print(f"[INFO] {table_name}: parquet vazio, nada a inserir.")
 
+    if contract_filter is not None:
+        print(f"[INFO] {table_name}: filtro CSV selecionou {csv_selected_rows} de {total.read_rows} linhas.")
+    timings = " | ".join(f"{key}={seconds:.3f}s" for key, seconds in total.timings.items())
+    print(f"[TEMPO] {table_name} | totais da carga | {timings}", flush=True)
     return total
 
 
@@ -2078,6 +2395,7 @@ def process_analises_streaming(
     chunksize: int,
     row_fallback: bool,
     error_dir: Path,
+    contract_filter: ImportContractPairs | None = None,
 ) -> ImportStats:
     return process_parquet_streaming(
         engine=engine,
@@ -2087,6 +2405,7 @@ def process_analises_streaming(
         chunksize=chunksize,
         row_fallback=row_fallback,
         error_dir=error_dir,
+        contract_filter=contract_filter,
     )
 
 
@@ -2097,6 +2416,7 @@ def process_procedimentos_streaming(
     chunksize: int,
     row_fallback: bool,
     error_dir: Path,
+    contract_filter: ImportContractPairs | None = None,
 ) -> ImportStats:
     return process_parquet_streaming(
         engine=engine,
@@ -2106,6 +2426,7 @@ def process_procedimentos_streaming(
         chunksize=chunksize,
         row_fallback=row_fallback,
         error_dir=error_dir,
+        contract_filter=contract_filter,
     )
 
 def process_one(
@@ -2116,7 +2437,12 @@ def process_one(
     chunksize: int,
     row_fallback: bool,
     error_dir: Path,
+    contract_filter: ImportContractPairs | None = None,
 ) -> ImportStats:
+    if contract_filter is not None and name in IMPORT_FILTER_EXEMPT:
+        print(f"[INFO] {name}: grupo sem chave contratada/contrato; importando sem filtro CSV.")
+        contract_filter = None
+
     if name == "analises":
         return process_analises_streaming(
             engine=engine,
@@ -2125,6 +2451,7 @@ def process_one(
             chunksize=chunksize,
             row_fallback=row_fallback,
             error_dir=error_dir,
+            contract_filter=contract_filter,
         )
     if name == "procedimentos":
         return process_procedimentos_streaming(
@@ -2134,11 +2461,17 @@ def process_one(
             chunksize=chunksize,
             row_fallback=row_fallback,
             error_dir=error_dir,
+            contract_filter=contract_filter,
         )
 
     print(f"[INFO] Lendo {name}...")
     df = pd.read_parquet(parquet_path)
     original_rows = len(df)
+    if contract_filter is not None:
+        df = filter_import_contracts(df, contract_filter)
+        print(f"[INFO] {name}: filtro CSV selecionou {len(df)} de {original_rows} linhas.")
+        if df.empty:
+            return ImportStats(TARGET_TABLES[name], parquet_path.name, read_rows=original_rows)
 
     if name == "contratos":
         df = map_contratos(df, company_id)
@@ -2173,7 +2506,6 @@ def process_one(
         error_dir=error_dir,
     )
     stats.read_rows = original_rows
-    stats.prepared_rows = len(df)
     return stats
 
 
@@ -2183,18 +2515,13 @@ def print_summary(stats_list: list[ImportStats]) -> None:
         print(
             f"{s.parquet_name} -> {s.table_name} | "
             f"lidas={s.read_rows} | preparadas={s.prepared_rows} | "
-            f"inseridas={s.inserted_rows} | falhas={s.failed_rows}"
+            f"inseridas={s.inserted_rows} | falhas={s.failed_rows} | sem_colaborador={s.missing_colaborador_rows}"
         )
 
 
 def main() -> int:
     args = parse_args()
-    engine = build_engine(args)
     error_dir = Path(args.error_dir)
-
-    with engine.connect() as conn:
-        db_name = conn.execute(text("SELECT DB_NAME()")).scalar()
-        print(f"[OK] Conectado no banco: {db_name}")
 
     parquet_files = {
         "contratos": Path(args.contratos),
@@ -2224,44 +2551,71 @@ def main() -> int:
         path = parquet_files[name]
         if not path.exists():
             raise FileNotFoundError(f"Arquivo não encontrado: {path}")
+        required = set(COLABORADOR_REFERENCE_COLUMNS) if name in COLABORADOR_REFERENCE_GROUPS else set()
+        if args.import_contract_pairs is not None and name not in IMPORT_FILTER_EXEMPT:
+            required.update(IMPORT_FILTER_COLUMNS)
+        if required:
+            schema = load_pyarrow_parquet().ParquetFile(path).schema_arrow
+            missing = required.difference(schema.names)
+            if missing:
+                raise ValueError(f"{path}: filtro de importacao exige {', '.join(sorted(missing))}.")
 
-    contratante_cnpj = normalize_cli_text(args.contratante_cnpj)
-    should_cleanup = args.truncate or contratante_cnpj is not None
+    engine = build_engine(args)
+    with import_timing(f"conexao SQL Server | PID={os.getpid()}"):
+        with engine.connect() as conn:
+            db_name = conn.execute(text("SELECT DB_NAME()")).scalar()
+            print(f"[OK] Conectado no banco: {db_name}")
+            if COLABORADOR_REFERENCE_GROUPS.intersection(names):
+                with conn.execute(text(
+                    f"SELECT TOP (0) {', '.join(COLABORADOR_REFERENCE_COLUMNS)} "
+                    f"FROM {TARGET_TABLES['colaboradores']}"
+                )):
+                    pass
+
+    contratante_cnpjs = parse_cnpjs(args.contratante_cnpj)
+    should_cleanup = args.truncate or bool(contratante_cnpjs)
     preserve_status_3_groups = {"contratos", "colaboradores", "operadores", "operadores_vinculos"}
 
     if should_cleanup:
-        if contratante_cnpj is not None:
-            print(f"[INFO] Limpando tabelas para contratante_cnpj={contratante_cnpj!r}...")
+        if contratante_cnpjs:
+            print(f"[INFO] Limpando tabelas para os CNPJs {', '.join(contratante_cnpjs)}...")
         else:
             print("[INFO] Limpando tabelas...")
         for name in reversed(names):
-            if contratante_cnpj is not None:
-                delete_by_contratante_cnpj(
-                    engine,
-                    TARGET_TABLES[name],
-                    contratante_cnpj,
-                    preserve_status_3=name in preserve_status_3_groups,
-                )
-            elif name in preserve_status_3_groups:
-                delete_preserving_status_3(engine, TARGET_TABLES[name])
-            else:
-                truncate_table(engine, TARGET_TABLES[name])
+            with import_timing(f"{TARGET_TABLES[name]} | limpeza + commit"):
+                if contratante_cnpjs:
+                    delete_by_contratante_cnpj(
+                        engine,
+                        TARGET_TABLES[name],
+                        contratante_cnpjs,
+                        preserve_status_3=name in preserve_status_3_groups,
+                    )
+                elif name in preserve_status_3_groups:
+                    delete_preserving_status_3(engine, TARGET_TABLES[name])
+                else:
+                    truncate_table(engine, TARGET_TABLES[name])
 
     stats_list: list[ImportStats] = []
     for name in names:
-        stats = process_one(
-            engine=engine,
-            name=name,
-            parquet_path=parquet_files[name],
-            company_id=args.company_id,
-            chunksize=args.chunksize,
-            row_fallback=args.row_fallback,
-            error_dir=error_dir,
-        )
+        with import_timing(f"{TARGET_TABLES[name]} | carga total sem limpeza"):
+            stats = process_one(
+                engine=engine,
+                name=name,
+                parquet_path=parquet_files[name],
+                company_id=args.company_id,
+                chunksize=args.chunksize,
+                row_fallback=args.row_fallback,
+                error_dir=error_dir,
+                contract_filter=args.import_contract_pairs,
+            )
         stats_list.append(stats)
-        if name == "colaboradores":
+        if args.adiar_deduplicacao and name in {"contratos", "colaboradores"}:
+            print(f"[INFO] {name}: deduplicacao adiada para a consolidacao de CNPJs.")
+        elif args.import_contract_pairs is not None and name in {"contratos", "colaboradores"}:
+            print(f"[INFO] {name}: limpeza global de duplicados desativada na importacao filtrada.")
+        elif name == "colaboradores":
             delete_colaboradores_duplicados_motivo_demissao_nulo(engine, TARGET_TABLES["colaboradores"])
-        if name == "contratos":
+        elif name == "contratos":
             delete_contratos_status_diferente_3_duplicados_com_status3(engine, TARGET_TABLES["contratos"])
 
     print_summary(stats_list)

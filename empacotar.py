@@ -15,9 +15,10 @@ MOTOR_FILES = (
     'executar_migracao.py', 'exportar_operadores.py', 'exportar_contratos.py',
     'exportar_colaboradores.py', 'exportar_analises.py', 'exportar_procedimentos.py',
     'exportar_riscos.py', 'exportar_blacklist.py', 'exportar_integracoes.py',
-    'exportar_operadores_vinculos.py', 'importar_validar.py',
-    'migracao_contrato_mapping.py', 'migracao_export_dates.py', 'migracao_criticas_report.py', 'migracao_html_text.py',
-    'migracao_logging.py', 'migracao_project_filter.py', 'migracao_sql_export.py',
+    'exportar_operadores_vinculos.py', 'importar_validar.py', 'consolidar_cnpj.py',
+    'migracao_contrato_mapping.py', 'migracao_import_filter.py', 'migracao_export_dates.py', 'migracao_criticas_report.py', 'migracao_html_text.py',
+    'migracao_logging.py', 'migracao_project_filter.py', 'migracao_sql_export.py', 'migracao_cnpj.py',
+    'migracao_risco_planilha.py',
 )
 FILES = (
     'Abrir Painel Migracao.cmd', 'Iniciar Painel Migracao.ps1', 'Instalar.cmd',

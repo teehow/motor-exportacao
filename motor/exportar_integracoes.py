@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+from migracao_cnpj import consolidated_export_query
 from migracao_contrato_mapping import apply_contrato_mapping
 from migracao_export_dates import adjust_export_datetimes
 from migracao_sql_export import iter_sql_chunks
@@ -43,8 +44,8 @@ select distinct
       , TRN.colaborador_motivo_reprovacao      
       , coalesce(ACC.id::text, 'migracao@bernhoeft.com.br') as aprovacao_autor_identificador
 from (
-select distinct 
-       CTR.cnpj					as contratante_cnpj 
+select
+       CTR.cnpj /* cnpj_consolidavel */ as contratante_cnpj
      , PRJ.name as contrato_numero
      , PRJ.id as _contrato_project_id
 	 , PRV.id					as contratada_identificador
@@ -92,6 +93,20 @@ select distinct
 		and   TCL.new_employee_status = 'APPROVED'
 	    order by TCL.id desc
 	    limit 1) as aprovacao_autor_identificador
+     , row_number() over (
+           partition by CTT.employee_id, TCE.contract_id, TCE.provider_id,
+                        TCC.name, TRC.training_date
+           order by
+               case TCE.status
+                   when 'APPROVED' then 1
+                   when 'DISAPPROVED' then 2
+                   when 'ABSENT' then 3
+                   when 'NOT_EVALUATED' then 4
+                   else 5
+               end,
+               TCE.created_at desc nulls last,
+               TCE.id desc
+       ) as _inscricao_ordem
 from   training_class_config as TCC
        inner join training_class as TRC 
                on TRC.training_class_config_id = TCC.id
@@ -113,10 +128,8 @@ from   training_class_config as TCC
               and PRJ.deleted = false
        inner join company as CTR
 	           on CTR.id = PRJ.company_id
-       left  join training_class_file as TCF
-               on TCF.training_class_id = TRC.id
-              and TCF.deleted = false
 where  PRJ.company_id = %(company_id)s
+  and TCC.deleted = false
   and (%(contratada_cnpjs)s::text[] is null or exists (
       select 1 from contratadas_filtradas as CF
       where CF.project_id = PRJ.id and CF.company_id = PRV.id
@@ -153,6 +166,7 @@ where  PRJ.company_id = %(company_id)s
                     where ACC.deleted = false
                     and not (ACC.active = false and ACC.uid is null)) as ACC
               on ACC.id = aprovacao_autor_identificador
+where TRN._inscricao_ordem = 1
 """
 
 
@@ -198,10 +212,11 @@ def export_to_parquet(args: argparse.Namespace, out_path: Path) -> None:
     try:
         logger.info("Executando consulta (company_id=%s)...", args.company_id)
 
+        sql, params = consolidated_export_query(SQL_SELECT, args, {"company_id": args.company_id, "project_names": args.project_names, "contratada_cnpjs": args.contratada_cnpjs, "contratada_project_ids": args.contratada_project_ids})
         for chunk in iter_sql_chunks(
-            SQL_SELECT,
+            sql,
             conn,
-            params={"company_id": args.company_id, "project_names": args.project_names, "contratada_cnpjs": args.contratada_cnpjs},
+            params=params,
             chunksize=args.chunksize,
         ):
             chunk = apply_contrato_mapping(chunk, args)

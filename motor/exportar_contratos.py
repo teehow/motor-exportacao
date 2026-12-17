@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+from migracao_cnpj import consolidated_export_query, parse_cnpjs
 from migracao_contrato_mapping import apply_contrato_mapping
 from migracao_export_dates import adjust_export_datetimes
 from migracao_sql_export import iter_sql_chunks
@@ -32,7 +33,7 @@ logger = logging.getLogger("export_contratos")
 
 SQL_SELECT = "with " + CONTRATADAS_CTE + r"""
 select distinct
-        CPN.cnpj            as contratante_cnpj
+        CPN.cnpj /* cnpj_consolidavel */ as contratante_cnpj
       , FAC.name            as contrato_grupo_area
       , DPT.name            as contrato_area
       , NULL                as contrato_familia
@@ -173,7 +174,7 @@ select distinct
       , NULL                as contrato_valor_reembolso
       , 1                   as contrato_utiliza_mao_obra
       , 0                   as contrato_classificacao_objeto_contratual
-      , NULL                as contrato_objeto_contratual
+      , PRJ.scope           as contrato_objeto_contratual
       , case when coalesce((select 1
          from project_company_plan as PCP
          where PCP.project_company_id = PRJ_CPN.id
@@ -509,7 +510,28 @@ def filter_cross_chunk_duplicates(chunk: pd.DataFrame, seen_hashes: set[int]) ->
     return chunk.loc[keep_mask].copy()
 
 
+def completar_contratada_principal(contratos: pd.DataFrame, contratante_cnpj: str) -> int:
+    cnpjs = contratos["contratante_cnpj"].astype("string").str.replace(r"[^0-9]", "", regex=True)
+    candidatos = contratos.loc[cnpjs.eq(contratante_cnpj)]
+    principais = candidatos["contratada_tipo"].astype("string").str.strip().str.upper().eq("CONTRATADA")
+    sem_principal = candidatos.loc[
+        ~candidatos["contrato_numero"].isin(candidatos.loc[principais, "contrato_numero"])
+    ]
+    escolhidos = sem_principal.sort_values(
+        "contratada_identificador", kind="stable", key=lambda ids: pd.to_numeric(ids, errors="raise")
+    ).drop_duplicates(subset="contrato_numero", keep="first")
+    contratos.loc[escolhidos.index, "contratada_tipo"] = "CONTRATADA"
+    return len(escolhidos)
+
+
 def export_to_parquet(args: argparse.Namespace, out_path: Path):
+    contratante_cnpjs = parse_cnpjs(getattr(args, "contratante_cnpj", None))
+    sql, params = consolidated_export_query(SQL_SELECT, args, {
+        "company_id": args.company_id, "project_names": args.project_names,
+        "contratada_cnpjs": args.contratada_cnpjs, "contratada_project_ids": args.contratada_project_ids,
+    })
+    if getattr(args, "consolidar_cnpj", None):
+        contratante_cnpjs = [params["cnpj_consolidado"]]
     mapping_df = load_grupoareas_mapping(
         csv_path=args.grupoareas_csv,
         encoding=args.grupoareas_encoding,
@@ -530,12 +552,24 @@ def export_to_parquet(args: argparse.Namespace, out_path: Path):
     parquet_writer = None
     total = 0
     seen_hashes: set[int] = set()
+    chunks_pendentes = []
+
+    def write_chunk(chunk: pd.DataFrame) -> None:
+        nonlocal parquet_writer, total
+        chunk["contrato_objeto_contratual"] = chunk["contrato_objeto_contratual"].astype("string")
+        table = pa.Table.from_pandas(chunk, preserve_index=False)
+        table = adjust_export_datetimes(table)
+        if parquet_writer is None:
+            parquet_writer = pq.ParquetWriter(out_path, table.schema, compression="snappy")
+        parquet_writer.write_table(table, row_group_size=args.chunksize)
+        total += len(chunk)
+        logger.info("Registros exportados acumulados: %s", total)
 
     for chunk_idx, chunk in enumerate(
         iter_sql_chunks(
-            SQL_SELECT,
+            sql,
             conn,
-            params={"company_id": args.company_id, "project_names": args.project_names, "contratada_cnpjs": args.contratada_cnpjs},
+            params=params,
             chunksize=args.chunksize,
         ),
         start=1,
@@ -558,16 +592,20 @@ def export_to_parquet(args: argparse.Namespace, out_path: Path):
             logger.info("Chunk %s ficou vazio após trocas/deduplicação; nada a gravar.", chunk_idx)
             continue
 
-        table = pa.Table.from_pandas(chunk, preserve_index=False)
-        table = adjust_export_datetimes(table)
+        if contratante_cnpjs:
+            # A principal existente ou o menor ID pode estar em outro lote do mesmo contrato final.
+            chunks_pendentes.append(chunk)
+            continue
 
-        if parquet_writer is None:
-            parquet_writer = pq.ParquetWriter(out_path, table.schema, compression="snappy")
+        write_chunk(chunk)
 
-        parquet_writer.write_table(table)
-
-        total += len(chunk)
-        logger.info("Registros exportados acumulados: %s", total)
+    if chunks_pendentes:
+        contratos = pd.concat(chunks_pendentes, ignore_index=True)
+        chunks_pendentes.clear()
+        for cnpj in contratante_cnpjs:
+            promovidos = completar_contratada_principal(contratos, cnpj)
+            logger.info("Contratadas principais completadas para %s: %s", cnpj, promovidos)
+        write_chunk(contratos)
 
     if parquet_writer:
         parquet_writer.close()

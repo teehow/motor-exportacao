@@ -2,7 +2,10 @@
 from __future__ import annotations
 
 import argparse
-from migracao_project_filter import parse_project_args
+from migracao_cnpj import add_contratante_cnpj_arg, consolidation_cnpj, normalize_contratante_cnpj_arg, parse_cnpjs
+from migracao_project_filter import add_risk_default_args, parse_project_args, parse_risk_default_args, validate_risk_default
+from migracao_import_filter import add_import_filter_arg, load_import_contract_filter
+from migracao_risco_planilha import add_risk_workbook_arg, normalize_risk_workbook_arg
 import os
 import re
 import shlex
@@ -88,8 +91,25 @@ def build_commands(
     project_company_account_data: Path | None = None,
     source_connection: dict | None = None,
     target_connection: dict | None = None,
+    risco_padrao_descricao: str | None = None,
+    risco_padrao_analise_id: str | int | list[int] | None = None,
+    riscos_inclusao_xlsx: Path | None = None,
+    procedimentos_fetch_size: int | None = None,
+    procedimentos_project_block_size: int = 0,
+    import_contract_data: Path | None = None,
+    analises_workers: int = 1,
+    procedimentos_workers: int = 1,
+    colaboradores_workers: int = 1,
+    riscos_workers: int = 1,
+    cleanup_by_cnpj: bool = True,
+    defer_deduplication: bool = False,
+    consolidar_cnpj: str | None = None,
 ) -> list[tuple[str, list[str]]]:
+    if import_contract_data is not None and truncate_import:
+        raise ValueError("--import-contract-data nao pode ser usado com --truncate.")
     source_args = build_source_args(source_password, source_connection)
+    if consolidar_cnpj:
+        source_args.extend(["--contratante-cnpj", contratante_cnpj, "--consolidar-cnpj", consolidar_cnpj])
     target = dict(host="localhost", port=1433, database="", user="", driver="ODBC Driver 17 for SQL Server")
     target.update(target_connection or {})
     if considerar_inactive:
@@ -105,6 +125,10 @@ def build_commands(
     operator_args = []
     if project_company_account_data is not None:
         operator_args.extend(["--project-company-account-data", str(project_company_account_data)])
+    descricao, analise_ids = validate_risk_default(risco_padrao_descricao, risco_padrao_analise_id)
+    risco_padrao_args = [] if descricao is None else [
+        f"--risco-padrao-descricao={descricao}", f"--risco-padrao-analise-id={','.join(map(str, analise_ids))}",
+    ]
 
     return [
         (
@@ -137,6 +161,7 @@ def build_commands(
                 ";",
                 "--grupoareas-log-limit",
                 "1000",
+                *(["--contratante-cnpj", contratante_cnpj] if contratante_cnpj and not consolidar_cnpj else []),
                 *source_args,
                 "--chunksize",
                 "50000",
@@ -153,6 +178,8 @@ def build_commands(
                 str(output_dir / "colaboradores.parquet"),
                 "--project-block-size",
                 str(colaboradores_project_block_size),
+                "--workers",
+                str(colaboradores_workers),
                 *source_args,
             ],
         ),
@@ -170,6 +197,8 @@ def build_commands(
                 str(analises_batch_size),
                 "--fetch-size",
                 str(analises_fetch_size),
+                "--workers",
+                str(analises_workers),
                 "--project-block-size",
                 str(analises_project_block_size),
                 "--parquet-compression",
@@ -188,6 +217,11 @@ def build_commands(
                 *source_args,
                 "--batch-size",
                 str(procedimentos_batch_size),
+                *(["--fetch-size", str(procedimentos_fetch_size)] if procedimentos_fetch_size is not None else []),
+                "--workers",
+                str(procedimentos_workers),
+                "--project-block-size",
+                str(procedimentos_project_block_size),
                 "--parquet-compression",
                 procedimentos_parquet_compression,
             ],
@@ -208,6 +242,10 @@ def build_commands(
                 str(riscos_chunksize),
                 "--project-block-size",
                 str(riscos_project_block_size),
+                "--workers",
+                str(riscos_workers),
+                *risco_padrao_args,
+                *(["--riscos-inclusao-xlsx", str(riscos_inclusao_xlsx)] if riscos_inclusao_xlsx else []),
             ],
         ),
         (
@@ -285,7 +323,10 @@ def build_commands(
                 "--company-id",
                 company_id,
                 *(["--truncate"] if truncate_import else []),
-                *(["--contratante-cnpj", contratante_cnpj] if contratante_cnpj else []),
+                *(["--adiar-deduplicacao"] if defer_deduplication else []),
+                *(["--contratante-cnpj", contratante_cnpj]
+                  if cleanup_by_cnpj and contratante_cnpj and import_contract_data is None else []),
+                *(["--import-contract-data", str(import_contract_data)] if import_contract_data is not None else []),
                 "--chunksize",
                 "10000",
             ],
@@ -306,6 +347,7 @@ def processar_migracao_critica(password: str, cnpj: str, report_path: Path, conn
     connection = pyodbc.connect(";".join(f"{key}={odbc_value(value)}" for key, value in attributes.items()) + ";TrustServerCertificate=yes;")
     cursor = None
     try:
+        connection.timeout = 30 * 60
         cursor = connection.cursor()
         cursor.execute(
             "EXEC processar_migracao_critica @migracao_cnpj=?, @listar_criticas=1",
@@ -324,6 +366,43 @@ def processar_migracao_critica(password: str, cnpj: str, report_path: Path, conn
         if cursor is not None:
             cursor.close()
         connection.close()
+
+
+def build_consolidation_command(script_dir, sources, destination, target, password):
+    return [
+        sys.executable, str(script_dir / "consolidar_cnpj.py"),
+        "--contratante-cnpj", ",".join(sources), "--consolidar-cnpj", destination,
+        "--sqlserver-host", target["host"], "--sqlserver-port", str(target["port"]),
+        "--sqlserver-db", target["database"], "--sqlserver-user", target["user"],
+        "--sqlserver-driver", target["driver"], "--sqlserver-password", password or "",
+    ]
+
+
+def run_logged_step(label, command, script_dir, output_dir, dry_run):
+    if dry_run:
+        safe_command = command.copy()
+        for password_flag in ("--password", "--sqlserver-password"):
+            if password_flag in safe_command:
+                safe_command[safe_command.index(password_flag) + 1] = "[senha omitida]"
+        print(shlex.join(safe_command))
+        print(f"FIM | {label} | SIMULACAO", flush=True)
+        return 0
+    log_dir = output_dir / "logs"
+    log_dir.mkdir(parents=True, exist_ok=True)
+    stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+    log_path = log_dir / f"{Path(command[1]).stem}_{stamp}.log"
+    env = os.environ.copy()
+    env.update(MIGRACAO_LOG_FILE=str(log_path), PYTHONIOENCODING="utf-8")
+    started = time.monotonic()
+    with log_path.open("a", encoding="utf-8") as detail:
+        result = subprocess.run(command, cwd=script_dir, env=env, stdout=detail, stderr=subprocess.STDOUT)
+    if result.returncode != 0:
+        print(f"FIM | {label} | ERRO (codigo {result.returncode}) | Log: {log_path}", file=sys.stderr, flush=True)
+        print("FIM | executar_migracao.py | ERRO", file=sys.stderr, flush=True)
+        return result.returncode
+    parquet_summary = format_parquet_summary(command[2:])
+    print(f"FIM | {label} | OK | {time.monotonic() - started:.1f}s{parquet_summary}", flush=True)
+    return 0
 
 
 def parse_args() -> argparse.Namespace:
@@ -375,10 +454,8 @@ def parse_args() -> argparse.Namespace:
         default=os.getenv("GRT_MIGRACAO_PASSWORD"),
         help="Senha do SQL Server. Tambem pode ser informada via GRT_MIGRACAO_PASSWORD.",
     )
-    parser.add_argument(
-        "--contratante-cnpj",
-        help="Limita a limpeza ao contratante_cnpj e usa esse CNPJ no processamento final das criticas.",
-    )
+    add_contratante_cnpj_arg(parser, "CNPJs para completar contratadas principais, limitar a limpeza e processar criticas.")
+    parser.add_argument("--consolidar-cnpj", help="CNPJ unico de destino para consolidar os --contratante-cnpj apos a importacao.")
     parser.add_argument(
         "--processar-criticas",
         action="store_true",
@@ -396,6 +473,8 @@ def parse_args() -> argparse.Namespace:
         default=int(os.getenv("MIGRACAO_ANALISES_FETCH_SIZE", "5000")),
         help="Quantidade de linhas por busca no PostgreSQL; a escrita usa --analises-batch-size.",
     )
+    parser.add_argument("--analises-workers", type=int, choices=range(1, 5), default=1,
+                        help="Quantidade de consultas de analises em paralelo. Padrao: 1.")
     parser.add_argument(
         "--analises-project-block-size",
         type=int,
@@ -411,8 +490,18 @@ def parse_args() -> argparse.Namespace:
         "--procedimentos-batch-size",
         type=int,
         default=int(os.getenv("MIGRACAO_PROCEDIMENTOS_BATCH_SIZE", os.getenv("MIGRACAO_ANALISES_BATCH_SIZE", "50000"))),
-        help="Tamanho do lote usado na geracao streaming de procedimentos.parquet.",
+        help="Linhas por lote de escrita de procedimentos.parquet.",
     )
+    parser.add_argument(
+        "--procedimentos-fetch-size", type=int, default=os.getenv("MIGRACAO_PROCEDIMENTOS_FETCH_SIZE"),
+        help="Linhas por busca no PostgreSQL (padrao: tamanho do lote de escrita).",
+    )
+    parser.add_argument(
+        "--procedimentos-project-block-size", type=int, default=int(os.getenv("MIGRACAO_PROCEDIMENTOS_PROJECT_BLOCK_SIZE", "0")),
+        help="Quantidade de projetos por consulta de procedimentos (0: cursor unico).",
+    )
+    parser.add_argument("--procedimentos-workers", type=int, choices=range(1, 5), default=1,
+                        help="Quantidade de consultas de procedimentos em paralelo. Padrao: 1.")
     parser.add_argument(
         "--procedimentos-parquet-compression",
         default=os.getenv("MIGRACAO_PROCEDIMENTOS_PARQUET_COMPRESSION", os.getenv("MIGRACAO_ANALISES_PARQUET_COMPRESSION", "snappy")),
@@ -427,9 +516,11 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--riscos-project-block-size",
         type=int,
-        default=int(os.getenv("MIGRACAO_RISCOS_PROJECT_BLOCK_SIZE", "50")),
-        help="Quantidade de projetos por bloco na geracao de riscos.parquet. Use 0 para desativar.",
+        default=int(os.getenv("MIGRACAO_RISCOS_PROJECT_BLOCK_SIZE", "1")),
+        help="Quantidade de projetos por bloco na geracao de riscos.parquet (padrao: 1). Use 0 para desativar.",
     )
+    parser.add_argument("--riscos-workers", type=int, choices=range(1, 5), default=1,
+                        help="Quantidade de consultas de riscos em paralelo. Padrao: 1.")
     parser.add_argument(
         "--dry-run",
         action="store_true",
@@ -454,17 +545,45 @@ def parse_args() -> argparse.Namespace:
         default=int(os.getenv("MIGRACAO_COLABORADORES_PROJECT_BLOCK_SIZE", "50")),
         help="Projetos por bloco na geracao de colaboradores. Use 0 para desativar.",
     )
-    return parse_project_args(parser, filter_project_company_accounts=True)
+    parser.add_argument("--colaboradores-workers", type=int, choices=range(1, 5), default=1,
+                        help="Quantidade de consultas de colaboradores em paralelo. Padrao: 1.")
+    add_risk_default_args(parser)
+    add_risk_workbook_arg(parser)
+    add_import_filter_arg(parser)
+    args = parse_risk_default_args(parser, parse_project_args(parser, filter_project_company_accounts=True, export_consolidation=False))
+    normalize_risk_workbook_arg(parser, args)
+    normalize_contratante_cnpj_arg(parser, args)
+    try:
+        args.consolidar_cnpj = consolidation_cnpj(args.consolidar_cnpj, parse_cnpjs(args.contratante_cnpj))
+    except ValueError as exc:
+        parser.error(str(exc))
+    for group in ("analises", "procedimentos", "colaboradores", "riscos"):
+        if getattr(args, f"{group}_workers") > 1 and getattr(args, f"{group}_project_block_size") <= 0:
+            parser.error(f"--{group}-workers acima de 1 requer --{group}-project-block-size maior que zero.")
+    if args.import_contract_data is not None:
+        if args.consolidar_cnpj is not None:
+            parser.error("--consolidar-cnpj nao pode ser usado com o filtro CSV de importacao.")
+        if args.truncate_import:
+            parser.error("--import-contract-data nao pode ser usado com --truncate.")
+        args.import_contract_data = args.import_contract_data.expanduser().resolve()
+        try:
+            load_import_contract_filter(args.import_contract_data)
+        except (OSError, ValueError) as exc:
+            parser.error(str(exc))
+    return args
 
 
 def validate_inputs(script_dir: Path, data_dir: Path) -> None:
     required_scripts = [
+        "consolidar_cnpj.py",
+        "migracao_cnpj.py",
         "migracao_contrato_mapping.py",
         "migracao_export_dates.py",
         "migracao_logging.py",
         "migracao_criticas_report.py",
         "migracao_sql_export.py",
         "migracao_project_filter.py",
+        "migracao_import_filter.py",
         "exportar_operadores.py",
         "exportar_contratos.py",
         "exportar_colaboradores.py",
@@ -501,7 +620,7 @@ def main() -> int:
         raise ValueError("Informe a senha do SQL Server por GRT_MIGRACAO_PASSWORD ou --sqlserver-password.")
     executor_started = time.monotonic()
     print(f"INICIO | {datetime.now():%d/%m/%Y %H:%M:%S} | executar_migracao.py", flush=True)
-    args.contratante_cnpj = (args.contratante_cnpj or "").strip() or None
+    contratante_cnpjs = parse_cnpjs(args.contratante_cnpj)
     company_ids = parse_company_ids(args.company_id)
     script_dir = args.script_dir.resolve()
     output_dir = args.out_dir.resolve()
@@ -512,8 +631,8 @@ def main() -> int:
         output_dir.mkdir(parents=True, exist_ok=True)
 
     steps_per_company = 10
-    processar_criticas = args.processar_criticas and args.contratante_cnpj is not None
-    total_steps = len(company_ids) * steps_per_company + int(processar_criticas)
+    cnpjs_criticas = ([args.consolidar_cnpj] if args.consolidar_cnpj else contratante_cnpjs) if args.processar_criticas else []
+    total_steps = len(company_ids) * steps_per_company + int(bool(args.consolidar_cnpj)) + len(cnpjs_criticas)
     global_step = 0
 
     for company_index, company_id in enumerate(company_ids, start=1):
@@ -531,19 +650,32 @@ def main() -> int:
             sqlserver_password=args.sqlserver_password,
             analises_batch_size=args.analises_batch_size,
             analises_fetch_size=args.analises_fetch_size,
+            analises_workers=args.analises_workers,
             analises_project_block_size=args.analises_project_block_size,
             analises_parquet_compression=args.analises_parquet_compression,
             procedimentos_batch_size=args.procedimentos_batch_size,
+            procedimentos_fetch_size=args.procedimentos_fetch_size,
+            procedimentos_workers=args.procedimentos_workers,
+            procedimentos_project_block_size=args.procedimentos_project_block_size,
             procedimentos_parquet_compression=args.procedimentos_parquet_compression,
             riscos_chunksize=args.riscos_chunksize,
             riscos_project_block_size=args.riscos_project_block_size,
+            riscos_workers=args.riscos_workers,
+            risco_padrao_descricao=args.risco_padrao_descricao,
+            risco_padrao_analise_id=args.risco_padrao_analise_id,
+            riscos_inclusao_xlsx=args.riscos_inclusao_xlsx,
             truncate_import=truncate_import,
             contratante_cnpj=args.contratante_cnpj,
+            cleanup_by_cnpj=company_index == 1,
+            defer_deduplication=bool(args.consolidar_cnpj),
+            consolidar_cnpj=args.consolidar_cnpj,
             project_data=args.project_data,
             pendency_data=args.pendency_data,
             colaboradores_project_block_size=args.colaboradores_project_block_size,
+            colaboradores_workers=args.colaboradores_workers,
             contratada_data=args.contratada_data,
             troca_contrato_numero=args.troca_contrato_numero,
+            import_contract_data=args.import_contract_data,
             considerar_inactive=args.considerar_inactive,
             project_company_account_data=args.project_company_account_data,
             source_connection=source_connection,
@@ -553,53 +685,40 @@ def main() -> int:
         for label, command in commands:
             global_step += 1
             print(f"INICIO | {datetime.now():%d/%m/%Y %H:%M:%S} | [{global_step}/{total_steps}] {label} | company_id={company_id}", flush=True)
-            if args.dry_run:
-                safe_command = command.copy()
-                for password_flag in ("--password", "--sqlserver-password"):
-                    if password_flag in safe_command:
-                        safe_command[safe_command.index(password_flag) + 1] = "[senha omitida]"
-                print(shlex.join(safe_command))
-                print(f"FIM | {label} | SIMULACAO", flush=True)
-                continue
+            if code := run_logged_step(label, command, script_dir, company_output_dir, args.dry_run):
+                return code
 
-            log_dir = company_output_dir / "logs"
-            log_dir.mkdir(parents=True, exist_ok=True)
-            stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
-            log_path = log_dir / f"{Path(command[1]).stem}_{stamp}.log"
-            env = os.environ.copy()
-            env["MIGRACAO_LOG_FILE"] = str(log_path)
-            env["PYTHONIOENCODING"] = "utf-8"
-            started = time.monotonic()
-            with log_path.open("a", encoding="utf-8") as detail:
-                result = subprocess.run(command, cwd=script_dir, env=env, stdout=detail, stderr=subprocess.STDOUT)
-            if result.returncode != 0:
-                print(f"FIM | {label} | ERRO (codigo {result.returncode}) | Log: {log_path}", file=sys.stderr, flush=True)
-                print("FIM | executar_migracao.py | ERRO", file=sys.stderr, flush=True)
-                return result.returncode
-            parquet_summary = format_parquet_summary(command[2:])
-            print(f"FIM | {label} | OK | {time.monotonic() - started:.1f}s{parquet_summary}", flush=True)
+    if args.consolidar_cnpj:
+        global_step += 1
+        label = f"Consolidar CNPJ | CNPJ={args.consolidar_cnpj}"
+        print(f"INICIO | {datetime.now():%d/%m/%Y %H:%M:%S} | [{global_step}/{total_steps}] {label}", flush=True)
+        command = build_consolidation_command(script_dir, contratante_cnpjs, args.consolidar_cnpj,
+                                              target_connection, args.sqlserver_password)
+        if code := run_logged_step(label, command, script_dir, output_dir, args.dry_run):
+            return code
 
-    if processar_criticas:
+    falha_criticas = False
+    for cnpj in cnpjs_criticas:
+        global_step += 1
         started = time.monotonic()
-        print(f"INICIO | {datetime.now():%d/%m/%Y %H:%M:%S} | [{total_steps}/{total_steps}] Processar criticas da migracao", flush=True)
+        print(f"INICIO | {datetime.now():%d/%m/%Y %H:%M:%S} | [{global_step}/{total_steps}] Processar criticas | CNPJ={cnpj}", flush=True)
         if not args.dry_run:
             try:
                 stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
-                safe_cnpj = re.sub(r"[^0-9]", "", args.contratante_cnpj) or "contratante"
-                report_path = output_dir / "relatorios" / f"criticas_{safe_cnpj}_{stamp}.html"
-                processar_migracao_critica(args.sqlserver_password, args.contratante_cnpj, report_path, target_connection)
+                report_path = output_dir / "relatorios" / f"criticas_{cnpj}_{stamp}.html"
+                processar_migracao_critica(args.sqlserver_password, cnpj, report_path, target_connection)
                 print(f"FIM | Processar criticas | OK | {time.monotonic() - started:.1f}s | Relatorio: {report_path}", flush=True)
             except Exception as exc:
-                print(f"Falha ao processar criticas da migracao: {exc}", file=sys.stderr)
-                print("FIM | executar_migracao.py | ERRO", file=sys.stderr, flush=True)
-                return 1
+                falha_criticas = True
+                print(f"FIM | Processar criticas | ERRO | CNPJ={cnpj} | {exc}", file=sys.stderr, flush=True)
         else:
             print("FIM | Processar criticas | SIMULACAO", flush=True)
 
     if not args.dry_run:
         print(f"Logs detalhados: {output_dir} (pasta logs de cada empresa)")
-    print(f"FIM | executar_migracao.py | OK | {time.monotonic() - executor_started:.1f}s", flush=True)
-    return 0
+    status = "ERRO nas criticas" if falha_criticas else "OK"
+    print(f"FIM | executar_migracao.py | {status} | {time.monotonic() - executor_started:.1f}s", flush=True)
+    return int(falha_criticas)
 
 
 if __name__ == "__main__":

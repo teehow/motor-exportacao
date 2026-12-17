@@ -30,6 +30,8 @@ Consulte [LEIA-ME.md](LEIA-ME.md) para instalacao, seguranca e uso; [dados/LEIA-
 
 Altere os scripts refatorados em `motor/`, nao copias antigas de outros diretorios. Este repositorio deve ser a fonte das proximas distribuicoes.
 
+A exportacao de riscos usa um projeto por bloco como padrao e reune todos os blocos no mesmo Parquet. O SQL restringe as pendencias aos colaboradores e tipos associados as atividades de risco selecionadas. O tamanho do bloco pode ser alterado no painel ou por `--riscos-project-block-size` no executor (`--project-block-size` no exportador direto); perfis salvos mantem seu valor anterior.
+
 Dentro da pasta do projeto:
 
 ```powershell

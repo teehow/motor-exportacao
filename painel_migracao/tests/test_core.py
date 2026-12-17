@@ -49,9 +49,12 @@ class CoreTests(unittest.TestCase):
                 core.company_ids(self.config)
 
     def test_all_generated_commands_parse_and_connections_override(self):
-        self.config.update(cnpj='08873873000110')
+        self.config.update(cnpj='00000001000100')
         self.config['source'].update(host='source.example', port=15432, user='reader')
         self.config['target'].update(host='target.example', port=11433, user='writer')
+        self.config['tuning'].update(analises_workers=2, procedimentos_workers=3, procedimentos_batch_size=30000, procedimentos_fetch_size=8000,
+                                     procedimentos_project_block_size=10, procedimentos_parquet_compression='zstd',
+                                     colaboradores_workers=3, riscos_workers=2)
         steps = core.build_steps(self.config, self.root)
         self.assertEqual(len(steps), 18)
         self.assertEqual([s['group'] for s in steps[:9]], list(core.GROUPS))
@@ -63,6 +66,19 @@ class CoreTests(unittest.TestCase):
             if step['phase'] == 'Exportacao':
                 self.assertEqual(args.host, 'source.example')
                 self.assertEqual(args.port, 15432)
+                if step['group'] == 'contratos':
+                    self.assertEqual(args.contratante_cnpj, '00000001000100')
+                if step['group'] == 'riscos':
+                    self.assertEqual(args.project_block_size, 1)
+                    self.assertEqual(args.workers, 2)
+                if step['group'] == 'colaboradores':
+                    self.assertEqual(args.workers, 3)
+                if step['group'] == 'analises':
+                    self.assertEqual(args.workers, 2)
+                if step['group'] == 'procedimentos':
+                    self.assertEqual(args.workers, 3)
+                    self.assertEqual((args.batch_size, args.fetch_size, args.project_block_size, args.parquet_compression),
+                                     (30000, 8000, 10, 'zstd'))
             else:
                 self.assertEqual(args.sqlserver_host, 'target.example')
                 self.assertEqual(args.sqlserver_port, 11433)
@@ -70,8 +86,17 @@ class CoreTests(unittest.TestCase):
                 self.assertFalse(args.truncate)
                 self.assertIsNone(args.contratante_cnpj)
 
+    def test_parallel_workers_require_a_project_block(self):
+        for group in ('analises', 'procedimentos', 'colaboradores', 'riscos'):
+            with self.subTest(group=group):
+                self.config.update(groups=[group], mode='Somente exportacao')
+                self.config['tuning'][f'{group}_workers'] = 2
+                self.config['tuning'][f'{group}_project_block_size'] = 0
+                with self.assertRaisesRegex(ValueError, 'projetos por bloco'):
+                    core.validate(self.config)
+
     def test_cleanup_only_first_company_and_selected_groups(self):
-        self.config.update(company_ids='7455,8440', groups=['operadores'], cleanup=True, cnpj='08873873000110')
+        self.config.update(company_ids='7455,8440', groups=['operadores'], cleanup=True, cnpj='00000001000100')
         steps = core.build_steps(self.config, self.root)
         imports = [s for s in steps if s['phase'] == 'Importacao']
         self.assertIn('--truncate', imports[0]['command'])
@@ -79,6 +104,28 @@ class CoreTests(unittest.TestCase):
         self.assertNotIn('--truncate', imports[1]['command'])
         self.assertNotIn('--contratante-cnpj', imports[1]['command'])
         self.assertEqual(len(steps), 4)
+
+    def test_multiple_cnpjs_keep_cleanup_scoped_and_make_separate_critical_steps(self):
+        self.config.update(company_ids='7455,8440', groups=['contratos'], cleanup=True, criticas=True,
+                           cnpj='00.000.001/0001-00; 12345678000100, 00000001000100',
+                           grupoareas_csv=str(ROOT.parent / 'dados' / 'exemplos' / 'grupoAreas.csv'))
+        core.validate(self.config)
+        steps = core.build_steps(self.config, self.root)
+        exports = [s['command'] for s in steps if s['phase'] == 'Exportacao']
+        imports = [s['command'] for s in steps if s['phase'] == 'Importacao']
+        for command in exports + imports[:1]:
+            self.assertEqual(command[command.index('--contratante-cnpj') + 1], '00000001000100,12345678000100')
+        self.assertNotIn('--contratante-cnpj', imports[1])
+        self.assertNotIn('--truncate', imports[1])
+        self.assertEqual([(s['cnpj'], s['criticas_file']) for s in steps if s['phase'] == 'Criticas'], [
+            ('00000001000100', 'criticas_00000001000100.html'),
+            ('12345678000100', 'criticas_12345678000100.html'),
+        ])
+        self.config['cleanup'] = False
+        steps = core.build_steps(self.config, self.root)
+        self.assertTrue(all('--contratante-cnpj' not in s['command'] for s in steps if s['phase'] == 'Importacao'))
+        with self.assertRaisesRegex(ValueError, 'CNPJ invalido'):
+            core.validate(dict(self.config, cnpj='00000001000100, 123456'))
 
     def test_import_only_uses_existing_folder(self):
         self.config.update(mode='Somente importacao', groups=['riscos'], import_dir=str(self.root))
@@ -162,24 +209,50 @@ class CoreTests(unittest.TestCase):
         self.assertEqual(run.steps[0]['status'], 'Simulado')
 
     def test_critical_results_and_parameterized_cnpj(self):
+        import pyodbc
+
         run, _ = self.make_run()
         run.run_dir.mkdir(parents=True)
-        run.config['cnpj'] = '08.873.873/0001-10'
-        cursor = Mock()
+        run.config['cnpj'] = '00.000.001/0001-00'
+        cursor = Mock(spec_set=pyodbc.Cursor)
         cursor.description = [('retorno',)]
         cursor.messages = []
         cursor.fetchmany.side_effect = [[('<valor>',)], []]
         cursor.nextset.return_value = False
-        connection = Mock()
-        connection.cursor.return_value = cursor
-        step = run.steps[0]
+        connection = Mock(spec_set=pyodbc.Connection)
+
+        def create_cursor():
+            self.assertEqual(connection.timeout, 1800)
+            return cursor
+
+        connection.cursor.side_effect = create_cursor
+        run.config.update(criticas=True)
+        step = core.build_steps(run.config, run.run_dir)[-1]
         with patch.dict(sys.modules, {'pyodbc': SimpleNamespace(connect=Mock(return_value=connection))}):
             run.criticas(step)
         self.assertIn('?', cursor.execute.call_args.args[0])
-        self.assertEqual(cursor.execute.call_args.args[1], '08873873000110')
+        self.assertEqual(cursor.execute.call_args.args[1], '00000001000100')
         self.assertEqual(step['records'], 1)
         connection.commit.assert_called_once()
+        connection.rollback.assert_not_called()
+        cursor.close.assert_called_once()
+        connection.close.assert_called_once()
+        self.assertIsNone(run.critical_cursor)
         self.assertIn('&lt;valor&gt;', (run.run_dir / 'criticas.html').read_text())
+
+    def test_critical_error_does_not_skip_remaining_cnpjs(self):
+        self.config.update(groups=['operadores'], mode='Somente importacao', criticas=True,
+                           cnpj='00000002000100,00000003000100')
+        events = []
+        run = core.MigrationRun(self.config, lambda kind, value: events.append((kind, value)))
+        with patch.object(run, 'script'), patch.object(run, 'criticas', side_effect=[
+                RuntimeError('CNPJ nao configurado para a migracao'), None]) as criticas:
+            run.execute()
+        self.assertEqual([call.args[0]['cnpj'] for call in criticas.call_args_list],
+                         ['00000002000100', '00000003000100'])
+        self.assertEqual([step['status'] for step in run.steps], ['Concluido', 'Erro', 'Concluido'])
+        self.assertEqual(events[-1][1]['status'], 'Erro')
+        self.assertTrue((run.run_dir / 'relatorio.html').is_file())
 
     def test_importer_selected_files_validation_and_odbc_escaping(self):
         path = Path(self.config['script_dir']) / core.IMPORTER

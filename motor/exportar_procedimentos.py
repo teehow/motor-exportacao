@@ -4,14 +4,18 @@
 from __future__ import annotations
 
 import argparse
+from migracao_cnpj import consolidated_export_query
 from migracao_contrato_mapping import apply_contrato_mapping
 from migracao_export_dates import adjust_export_datetimes
 from migracao_html_text import strip_html_text
 from migracao_project_filter import CONTRATADAS_CTE, parse_project_args
+from migracao_sql_export import iter_parallel_project_batches
 import logging
 import os
+from contextlib import closing
 from datetime import date, datetime
 from pathlib import Path
+from time import perf_counter
 
 import pandas as pd
 import psycopg2
@@ -61,6 +65,37 @@ PANDAS_TIMESTAMP_MIN = pd.Timestamp.min
 PANDAS_TIMESTAMP_MAX = pd.Timestamp.max
 
 
+SQL_DATAS_ANALISE = r"""
+pendencias_sem_data as materialized (
+    select pendencia_id, pendencia_criada_em
+    from pendencias_base
+    where analise_data is null
+),
+postagens_analise as (
+    select PD.pendencia_id, DOC.created_at as data_postagem_resposta
+    from pendencias_sem_data as PD
+    inner join document as DOC on DOC.pendency_id = PD.pendencia_id and DOC.deleted = false
+    union all
+    select PD.pendencia_id, HST.created_at
+    from pendencias_sem_data as PD
+    inner join pendency_history as HST on HST.pendency_id = PD.pendencia_id and HST.deleted = false
+    where coalesce(HST.message, '') <> ''
+      and coalesce(HST.description, '') = ''
+      and HST.item_name is null
+),
+-- Calcula as datas antes de multiplicar a pendencia por colaborador ou checklist.
+datas_analise as materialized (
+    select pendencia_id, analise_data as analise_data_analise
+    from pendencias_base
+    where analise_data is not null
+    union all
+    select distinct PD.pendencia_id, coalesce(POST.data_postagem_resposta, PD.pendencia_criada_em)
+    from pendencias_sem_data as PD
+    left join postagens_analise as POST on POST.pendencia_id = PD.pendencia_id
+)
+"""
+
+
 SQL_SELECT = "with " + CONTRATADAS_CTE + r"""
 -- Refatoracao da exportacao de procedimentos.
 --
@@ -89,6 +124,17 @@ pendencias_base as materialized (
         PCY.reference_month,
         PCY.created_at as pendencia_criada_em,
         PCY.pendency_id as analise_objeto_identificador,
+        exists (
+            select 1
+            from pendency_checklist as RESPOSTA
+            inner join system_checklist as ITEM
+                    on ITEM.id = RESPOSTA.system_checklist_id
+                   and ITEM.system_pendency_id = PCY.pendency_id
+                   and ITEM.deleted = false
+            where RESPOSTA.pendency_id = PCY.id
+              and RESPOSTA.deleted = false
+              and RESPOSTA.status in ('OK', 'INVALID', 'NOT_APPLICABLE')
+        ) as possui_resposta_checklist,
         case when PCY.created_at >= PAR.data_corte then (
             select max(CKL.created_at)
             from pendency_checklist_log as CKL
@@ -111,7 +157,9 @@ pendencias_base as materialized (
             when exists (
                 select 1 from pendency_history as HST
                 where HST.pendency_id = PCY.id and HST.deleted = false
-                  and HST.message <> '' and HST.item_name is not null
+                  and coalesce(HST.message, '') <> ''
+                  and coalesce(HST.description, '') = ''
+                  and HST.item_name is null
             ) then 'JUSTIFICATIVA'
             else 'SEM ENTREGA'
         end as analise_objeto_tipo_entrega,
@@ -127,12 +175,13 @@ pendencias_base as materialized (
         PRJ.start_date as projeto_data_inicio,
         PRJ.end_date as projeto_data_fim,
 
-        CTR.cnpj as contratante_cnpj,
+        CTR.cnpj /* cnpj_consolidavel */ as contratante_cnpj,
         CPN.id as contratada_identificador
     from parametros as PAR
          inner join project as PRJ
                  on PRJ.company_id = PAR.company_id
                 and (%(project_names)s::text[] is null or PRJ.name = any(%(project_names)s::text[]))
+                and (%(project_ids)s::integer[] is null or PRJ.id = any(%(project_ids)s::integer[]))
                 and PRJ.deleted = false
          inner join company as CTR
                  on CTR.id = PRJ.company_id
@@ -167,6 +216,41 @@ pendencias_base as materialized (
          inner join plan as PLN
                  on PLN.id = PCY.plan_id
                 and PLN.deleted = false
+    where exists (
+        select 1 from system_checklist as CKL
+        where CKL.system_pendency_id = PCY.pendency_id and CKL.deleted = false
+    )
+),
+
+pendencias_colaboradores as materialized (
+    select distinct PE.pendency_id, PE.employee_id
+    from pendencias_base as PB
+    inner join pendency_employee as PE on PE.pendency_id = PB.pendencia_id and PE.deleted = false
+),
+
+alvos_contrato as (
+    select PB.projeto_id, PB.employee_id
+    from pendencias_base as PB
+    where PB.employee_id is not null
+    union
+    select PB.projeto_id, PE.employee_id
+    from pendencias_base as PB
+    inner join pendencias_colaboradores as PE on PE.pendency_id = PB.pendencia_id
+    where PE.employee_id is not null
+),
+
+contratos_colaborador as materialized (
+    select AC.projeto_id, AC.employee_id, CTT.created_at
+    from alvos_contrato as AC
+    cross join lateral (
+        select CTT.created_at
+        from contract as CTT
+        where CTT.employee_id = AC.employee_id
+          and CTT.project_id = AC.projeto_id
+          and CTT.deleted = false
+        order by CTT.created_at desc nulls last, CTT.id desc
+        limit 1
+    ) as CTT
 ),
 
 checklists_priorizados as materialized (
@@ -191,17 +275,14 @@ pendencias_alvo as (
     select
         PB.pendencia_id,
         PB.plan_id,
-        PB.reference_month,
-        PB.pendencia_criada_em,
-        PB.analise_data,
         PB.analise_objeto_tipo_entrega,
+        PB.possui_resposta_checklist,
         PB.analise_objeto_identificador,
         PB.analise_objeto_tipo,
         PB.contratante_cnpj,
         PB.contrato_numero,
         PB.projeto_id as _contrato_project_id,
         PB.contratada_identificador,
-        EMP.id as employee_id,
         EMP.id::text as colaborador_identificador,
         case
             when REF.competencia_referencia < PB.projeto_data_inicio then PB.projeto_data_inicio
@@ -213,16 +294,8 @@ pendencias_alvo as (
          inner join employee as EMP
                  on EMP.id = PB.employee_id
                 and EMP.deleted = false
-         inner join lateral (
-             select CTT.created_at
-             from contract as CTT
-             where CTT.employee_id = EMP.id
-               and CTT.project_id = PB.projeto_id
-               and CTT.deleted = false
-             order by CTT.created_at desc nulls last, CTT.id desc
-             limit 1
-         ) as CTT
-                on true
+         inner join contratos_colaborador as CTT
+                 on CTT.employee_id = EMP.id and CTT.projeto_id = PB.projeto_id
          cross join lateral (
              select case
                  when PB.plan_id = 2 then coalesce(PB.reference_month,
@@ -255,17 +328,14 @@ pendencias_alvo as (
     select
         PB.pendencia_id,
         PB.plan_id,
-        PB.reference_month,
-        PB.pendencia_criada_em,
-        PB.analise_data,
         PB.analise_objeto_tipo_entrega,
+        PB.possui_resposta_checklist,
         PB.analise_objeto_identificador,
         PB.analise_objeto_tipo,
         PB.contratante_cnpj,
         PB.contrato_numero,
         PB.projeto_id as _contrato_project_id,
         PB.contratada_identificador,
-        EMP.id as employee_id,
         EMP.id::text as colaborador_identificador,
         case
             when REF.competencia_referencia < PB.projeto_data_inicio then PB.projeto_data_inicio
@@ -274,27 +344,14 @@ pendencias_alvo as (
             else REF.competencia_referencia
         end as competencia_data
     from pendencias_base as PB
-         inner join lateral (
-             select distinct PCY_EMP.employee_id
-             from pendency_employee as PCY_EMP
-             where PCY_EMP.pendency_id = PB.pendencia_id
-               and PCY_EMP.deleted = false
-               and (PB.employee_id is null or PCY_EMP.employee_id <> PB.employee_id)
-         ) as PE
-                on true
+         inner join pendencias_colaboradores as PE
+                 on PE.pendency_id = PB.pendencia_id
+                and (PB.employee_id is null or PE.employee_id <> PB.employee_id)
          inner join employee as EMP
                  on EMP.id = PE.employee_id
                 and EMP.deleted = false
-         inner join lateral (
-             select CTT.created_at
-             from contract as CTT
-             where CTT.employee_id = EMP.id
-               and CTT.project_id = PB.projeto_id
-               and CTT.deleted = false
-             order by CTT.created_at desc nulls last, CTT.id desc
-             limit 1
-         ) as CTT
-                on true
+         inner join contratos_colaborador as CTT
+                 on CTT.employee_id = EMP.id and CTT.projeto_id = PB.projeto_id
          cross join lateral (
              select case
                  when PB.plan_id = 2 then coalesce(PB.reference_month,
@@ -327,17 +384,14 @@ pendencias_alvo as (
     select
         PB.pendencia_id,
         PB.plan_id,
-        PB.reference_month,
-        PB.pendencia_criada_em,
-        PB.analise_data,
         PB.analise_objeto_tipo_entrega,
+        PB.possui_resposta_checklist,
         PB.analise_objeto_identificador,
         PB.analise_objeto_tipo,
         PB.contratante_cnpj,
         PB.contrato_numero,
         PB.projeto_id as _contrato_project_id,
         PB.contratada_identificador,
-        null::integer as employee_id,
         null::text as colaborador_identificador,
         case
             when PB.plan_id = 2 then
@@ -359,16 +413,16 @@ pendencias_alvo as (
       and PB.system_pendency_type in ('SERVICE_PROVIDED', 'PROVIDER')
       and not exists (
           select 1
-          from pendency_employee as PCY_EMP
-          where PCY_EMP.pendency_id = PB.pendencia_id
-            and PCY_EMP.deleted = false
+          from pendencias_colaboradores as PE
+          where PE.pendency_id = PB.pendencia_id
       )
       and not exists (
           select 1
           from system_pendency_activity_type as SPAT
           where SPAT.system_pendency_id = PB.analise_objeto_identificador
       )
-)
+),
+""" + SQL_DATAS_ANALISE + r"""
 
 select
     PA.contratante_cnpj,
@@ -388,57 +442,32 @@ select
     SYS_CKL.id as procedimento_identificador,
     case
         when CALC.procedimento_conforme <> 'NIL' then CALC.procedimento_conforme
-        when PA.analise_objeto_tipo_entrega = 'SEM ENTREGA' and SYS_CKL.procedimento_principal then 'NÃO'
-        when PA.analise_objeto_tipo_entrega = 'SEM ENTREGA' then 'N/A'
-        when PA.analise_objeto_tipo_entrega <> 'SEM ENTREGA' then 'N/A'
-        else CALC.procedimento_conforme
+        when not PA.possui_resposta_checklist and SYS_CKL.procedimento_principal then 'NÃO'
+        else 'N/A'
     end as procedimento_conforme,
     case
-        when PA.analise_objeto_tipo_entrega = 'SEM ENTREGA'
-         and CALC.procedimento_conforme = 'NIL' and SYS_CKL.procedimento_principal
-            then 'O documento não foi apresentado (Migração BexUp).'
+        when not PA.possui_resposta_checklist
+         and CALC.procedimento_conforme = 'NIL' and SYS_CKL.procedimento_principal then
+            case when PA.analise_objeto_tipo_entrega = 'SEM ENTREGA'
+                 then 'O documento não foi apresentado (Migração BexUp).'
+                 else 'Confirmamos o recebimento do(s) documento(s) e/ou justificativa(s) (Migração BexUp).'
+            end
         else trim(split_part(PCY_CKL.invalid_description, 'RECOMENDAÇÃO:', 1))
     end as procedimento_comentario,
     case
-        when PA.analise_objeto_tipo_entrega = 'SEM ENTREGA'
-         and CALC.procedimento_conforme = 'NIL' and SYS_CKL.procedimento_principal
-            then 'Deverá ser apresentado o documento.'
+        when not PA.possui_resposta_checklist
+         and CALC.procedimento_conforme = 'NIL' and SYS_CKL.procedimento_principal then
+            case when PA.analise_objeto_tipo_entrega = 'SEM ENTREGA'
+                 then 'Deverá ser apresentado o documento.'
+                 else 'Este apontamento não é uma reprovação. Caso todos os documentos do colaborador tenham sido enviados, a análise entrará na fila de verificação da equipe Bernhoeft'
+            end
         when PCY_CKL.invalid_description like '%%RECOMENDAÇÃO:%%'
             then split_part(PCY_CKL.invalid_description, 'RECOMENDAÇÃO:', 2)
         else null
     end as procedimento_recomendacao
 from pendencias_alvo as PA
      cross join parametros as PAR
-     cross join lateral (
-         -- So consulta postagens quando nao existe data de analise no log/historico.
-         with documentos_pendencia as materialized (
-             select DOC.created_at
-             from document as DOC
-             where PA.analise_data is null
-               and DOC.pendency_id = PA.pendencia_id and DOC.deleted = false
-         ),
-         justificativas_pendencia as materialized (
-             select HST.created_at
-             from pendency_history as HST
-             where PA.analise_data is null
-               and HST.pendency_id = PA.pendencia_id
-               and HST.deleted = false and HST.message <> '' and HST.item_name is not null
-               and not exists (select 1 from documentos_pendencia)
-         )
-         select distinct
-             coalesce(PA.analise_data, RES.data_postagem_resposta, PA.pendencia_criada_em) as analise_data_analise
-         from (
-             select DOC.created_at as data_postagem_resposta
-             from documentos_pendencia as DOC
-             union all
-             select HST.created_at
-             from justificativas_pendencia as HST
-             union all
-             select null::timestamp
-             where not exists (select 1 from documentos_pendencia)
-               and not exists (select 1 from justificativas_pendencia)
-         ) as RES
-     ) as DAT
+     inner join datas_analise as DAT on DAT.pendencia_id = PA.pendencia_id
      inner join checklists_priorizados as SYS_CKL
              on SYS_CKL.system_pendency_id = PA.analise_objeto_identificador
      left join pendency_checklist as PCY_CKL
@@ -453,6 +482,16 @@ from pendencias_alvo as PA
              else 'NIL'
          end as procedimento_conforme
      ) as CALC
+"""
+
+
+PROJECT_IDS_SQL = """
+select PRJ.id
+from project as PRJ
+where PRJ.company_id = %(company_id)s
+  and PRJ.deleted = false
+  and (%(project_names)s::text[] is null or PRJ.name = any(%(project_names)s::text[]))
+order by PRJ.id
 """
 
 
@@ -477,14 +516,20 @@ def parse_args() -> argparse.Namespace:
         "--batch-size",
         type=int,
         default=50000,
-        help="Quantidade de linhas por lote na leitura do PostgreSQL e escrita do Parquet.",
+        help="Quantidade de linhas por lote de escrita no Parquet.",
     )
+    p.add_argument("--fetch-size", type=int, default=None,
+                   help="Linhas por busca PostgreSQL, limitadas ao lote de escrita (padrao: --batch-size).")
+    p.add_argument("--project-block-size", type=int, default=0,
+                   help="Quantidade de projetos por consulta (0: cursor unico).")
     p.add_argument(
         "--parquet-compression",
         default="snappy",
         help="Compressao do Parquet usada pelo pyarrow. Exemplos: snappy, gzip, zstd ou none.",
     )
 
+    p.add_argument("--workers", type=int, choices=range(1, 5), default=1,
+                   help="Consultas de procedimentos em paralelo (1 a 4). Requer projetos por bloco maior que zero.")
     return parse_project_args(p)
 
 
@@ -664,55 +709,150 @@ def empty_table(pa, schema):
     )
 
 
+def build_project_blocks(conn, args: argparse.Namespace) -> list[list[int] | None]:
+    size = args.project_block_size
+    if size == 0:
+        return [None]
+
+    with conn.cursor() as cur:
+        cur.execute(PROJECT_IDS_SQL, {"company_id": args.company_id, "project_names": args.project_names})
+        ids = [row[0] for row in cur.fetchall()]
+    return [ids[start:start + size] for start in range(0, len(ids), size)]
+
+
+def iter_procedure_block(conn, block_index, block_count, ids, sql, params, fetch_size):
+    started_block = perf_counter()
+    if ids is not None:
+        logger.info("Bloco %s/%s: %s projeto(s), project_id %s a %s.",
+                    block_index, block_count, len(ids), ids[0], ids[-1])
+    block_rows = batch_index = 0
+    block_fetch = 0.0
+    with conn.cursor(name=f"export_procedimentos_{os.getpid()}_{block_index}") as cur:
+        cur.itersize = fetch_size
+        started = perf_counter()
+        cur.execute(sql, dict(params, project_ids=ids))
+        cursor_seconds = perf_counter() - started
+        logger.info("Cursor PostgreSQL aberto em %.3fs; bloco %s/%s", cursor_seconds, block_index, block_count)
+        while True:
+            started = perf_counter()
+            rows = cur.fetchmany(fetch_size)
+            elapsed = perf_counter() - started
+            block_fetch += elapsed
+            block_rows += len(rows)
+            batch_index += 1
+            logger.info("Busca PostgreSQL: lote %s; %s linhas; %.3fs; bloco %s/%s",
+                        batch_index, len(rows), elapsed, block_index, block_count)
+            cols = [desc[0] for desc in cur.description] if rows else None
+            yield rows, cols, elapsed, cursor_seconds if batch_index == 1 else 0.0
+            if not rows:
+                break
+    logger.info("Bloco %s/%s lido: %s linhas; total: %.3fs; buscas PostgreSQL: %.3fs",
+                block_index, block_count, block_rows, perf_counter() - started_block, block_fetch)
+
+
 def export_to_parquet(args: argparse.Namespace, out_path: Path) -> None:
+    started_export = perf_counter()
     if args.batch_size <= 0:
         raise ValueError("--batch-size precisa ser maior que zero.")
+    fetch_size = args.batch_size if args.fetch_size is None else args.fetch_size
+    if fetch_size <= 0:
+        raise ValueError("--fetch-size precisa ser maior que zero.")
+    if args.project_block_size < 0:
+        raise ValueError("--project-block-size precisa ser maior ou igual a zero.")
+    workers = getattr(args, "workers", 1)
+    if not 1 <= workers <= 4 or (workers > 1 and not args.project_block_size):
+        raise ValueError("--workers deve estar entre 1 e 4; acima de 1 requer --project-block-size maior que zero.")
+    fetch_size = min(fetch_size, args.batch_size)
 
     connect_kwargs = build_connect_kwargs(args)
     pa, pq = load_pyarrow_modules()
     schema = build_parquet_schema(pa)
     compression = None if str(args.parquet_compression).lower() == "none" else args.parquet_compression
     tmp_path = out_path.with_name(f"{out_path.name}.tmp")
-    sql_select = SQL_SELECT.strip().rstrip(";")
 
     if tmp_path.exists():
         tmp_path.unlink()
 
     writer = None
     total_rows = 0
+    cursor_seconds = fetch_seconds = preparation_seconds = parquet_seconds = 0.0
+    pending_rows = []
+    columns = None
+
+    def write_batch(rows, cols) -> None:
+        nonlocal total_rows, preparation_seconds, parquet_seconds
+        started = perf_counter()
+        df = pd.DataFrame.from_records(rows, columns=cols)
+        df = apply_contrato_mapping(df, args)
+        df = normalize_batch(df)
+        table = pa.Table.from_pandas(df, schema=schema, preserve_index=False)
+        table = adjust_export_datetimes(table)
+        prepared = perf_counter()
+        writer.write_table(table)
+        written = perf_counter()
+        preparation_seconds += prepared - started
+        parquet_seconds += written - prepared
+        total_rows += len(df)
+        logger.info("Lote gravado: %s linhas; total acumulado: %s; preparacao: %.3fs; escrita: %.3fs",
+                    len(df), total_rows, prepared - started, written - prepared)
 
     try:
         logger.info("Conectando no PostgreSQL...")
-        with psycopg2.connect(**connect_kwargs) as conn:
-            conn.set_session(readonly=True)
-            cursor_name = f"export_procedimentos_{os.getpid()}"
+        # Mantem o snapshot disponivel para os leitores sem COMMIT no encerramento.
+        with closing(psycopg2.connect(**connect_kwargs)) as conn:
+            if args.project_block_size:
+                conn.set_session(readonly=True, isolation_level="REPEATABLE READ")
+            else:
+                conn.set_session(readonly=True)
+            blocks = build_project_blocks(conn, args)
 
             logger.info(
-                "Executando query para company_id=%s em lotes de %s linhas...",
-                args.company_id,
-                args.batch_size,
+                "Executando query para company_id=%s; %s consulta(s); projetos por bloco=%s; fetch=%s; escrita=%s.",
+                args.company_id, len(blocks), args.project_block_size, fetch_size, args.batch_size,
             )
-            with conn.cursor(name=cursor_name) as cur:
-                cur.itersize = args.batch_size
-                cur.execute(sql_select, {"company_id": args.company_id, "project_names": args.project_names, "pendency_ids": args.pendency_ids, "contratada_cnpjs": args.contratada_cnpjs, "considerar_inactive": args.considerar_inactive})
+            writer = pq.ParquetWriter(tmp_path, schema, compression=compression)
+            params = {"company_id": args.company_id, "project_names": args.project_names,
+                      "pendency_ids": args.pendency_ids, "contratada_cnpjs": args.contratada_cnpjs,
+                      "contratada_project_ids": args.contratada_project_ids, "considerar_inactive": args.considerar_inactive}
 
-                writer = pq.ParquetWriter(tmp_path, schema, compression=compression)
+            sql_select, params = consolidated_export_query(SQL_SELECT.strip().rstrip(";"), args, params)
 
-                while True:
-                    rows = cur.fetchmany(args.batch_size)
+            def read_block(connection, index, ids):
+                return iter_procedure_block(connection, index, len(blocks), ids, sql_select, params, fetch_size)
+
+            parallel = min(workers, len(blocks))
+            if parallel > 1:
+                logger.info("Consultas simultaneas de procedimentos: %s. Os tempos de leitura podem se sobrepor.", parallel)
+                with conn.cursor() as cur:
+                    cur.execute("SELECT pg_export_snapshot()")
+                    snapshot = cur.fetchone()[0]
+                worker_connect_kwargs = {"connect_timeout": 15, **connect_kwargs}
+                batches = iter_parallel_project_batches(lambda: psycopg2.connect(**worker_connect_kwargs),
+                                                        snapshot, parallel, blocks, read_block)
+            else:
+                batches = (batch for index, ids in enumerate(blocks, start=1) for batch in read_block(conn, index, ids))
+
+            with closing(batches) as stream:
+                for rows, cols, read_seconds, open_seconds in stream:
+                    cursor_seconds += open_seconds
+                    fetch_seconds += read_seconds
                     if not rows:
-                        break
+                        continue
+                    if columns is None:
+                        columns = cols
+                    elif columns != cols:
+                        raise RuntimeError("As colunas retornadas mudaram entre os blocos da exportacao.")
+                    offset = 0
+                    while offset < len(rows):
+                        count = min(args.batch_size - len(pending_rows), len(rows) - offset)
+                        pending_rows.extend(rows[offset:offset + count])
+                        offset += count
+                        if len(pending_rows) == args.batch_size:
+                            write_batch(pending_rows, columns)
+                            pending_rows.clear()
 
-                    cols = [desc[0] for desc in cur.description]
-                    df = pd.DataFrame.from_records(rows, columns=cols)
-                    df = apply_contrato_mapping(df, args)
-                    df = normalize_batch(df)
-                    table = pa.Table.from_pandas(df, schema=schema, preserve_index=False)
-                    table = adjust_export_datetimes(table)
-                    writer.write_table(table)
-
-                    total_rows += len(df)
-                    logger.info("Lote gravado: %s linhas; total acumulado: %s", len(df), total_rows)
+            if pending_rows:
+                write_batch(pending_rows, columns)
 
         if writer is not None and total_rows == 0:
             writer.write_table(empty_table(pa, schema))
@@ -729,6 +869,10 @@ def export_to_parquet(args: argparse.Namespace, out_path: Path) -> None:
         tmp_path.replace(out_path)
 
     logger.info("Linhas retornadas: %s", total_rows)
+    elapsed = perf_counter() - started_export
+    logger.info("Vazao media da exportacao: %.0f registros/s em %.3fs.", total_rows / elapsed, elapsed)
+    logger.info("Tempos acumulados: cursor PostgreSQL: %.3fs; leitura PostgreSQL: %.3fs; preparacao: %.3fs; escrita Parquet: %.3fs",
+                cursor_seconds, fetch_seconds, preparation_seconds, parquet_seconds)
     logger.info("Arquivo gerado com sucesso: %s", out_path)
 
 def main() -> int:
